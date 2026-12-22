@@ -39,10 +39,7 @@ Button::Button(QQuickItem* parent)
 
   auto* txt = new QQuickText(this);
   txt->setTextFormat(QQuickText::PlainText);
-  QFont f(Theme::instance().fontFamily());
-  f.setPixelSize(Tokens::Type::Body);
-  f.setWeight(QFont::Medium);
-  txt->setFont(f);
+  txt->setFont(Theme::instance().uiFont(Tokens::Type::Body, QFont::Medium));
   txt->setHAlign(QQuickText::AlignHCenter);
   txt->setVAlign(QQuickText::AlignVCenter);
   m_textItem = txt;
@@ -539,10 +536,7 @@ void Segmented::setOptions(const std::vector<QString>& labels) {
     auto* txt = new QQuickText(this);
     txt->setTextFormat(QQuickText::PlainText);
     txt->setText(labels[static_cast<std::size_t>(i)]);
-    QFont f(Theme::instance().fontFamily());
-    f.setPixelSize(Tokens::Type::Label);
-    f.setWeight(QFont::Medium);
-    txt->setFont(f);
+    txt->setFont(Theme::instance().uiFont(Tokens::Type::Label, QFont::Medium));
     txt->setHAlign(QQuickText::AlignHCenter);
     txt->setVAlign(QQuickText::AlignVCenter);
     txt->setZ(2);
@@ -651,8 +645,7 @@ TextField::TextField(QQuickItem* parent)
 
   auto* ph = new QQuickText(this);
   ph->setTextFormat(QQuickText::PlainText);
-  QFont f(Theme::instance().fontFamily());
-  f.setPixelSize(Tokens::Type::BodySm);
+  const QFont f = Theme::instance().uiFont(Tokens::Type::BodySm);
   ph->setFont(f);
   ph->setVAlign(QQuickText::AlignVCenter);
   ph->setElideMode(QQuickText::ElideRight);

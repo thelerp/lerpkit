@@ -338,26 +338,13 @@ QSGNode* ImageView::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*) {
         delete node;
         return nullptr;
       }
+      m_lastMipmapped = false;
+      node->setMipmapFiltering(QSGTexture::None);
       node->setTexture(tex);
     }
     node->setSourceRect(QRectF(0.0, 0.0, m_lastRenderPx.width(), m_lastRenderPx.height()));
     node->setRect(QRectF(0.0, 0.0, width(), height()));
     return node;
-  }
-
-  if (m_texDirty) {
-    m_texDirty = false;
-    QQuickWindow::CreateTextureOptions opts =
-        m_image.hasAlphaChannel() ? QQuickWindow::TextureHasAlphaChannel : QQuickWindow::TextureIsOpaque;
-    if (m_image.width() <= 256 && m_image.height() <= 256) {
-      opts |= QQuickWindow::TextureCanUseAtlas;
-    }
-    QSGTexture* tex = window()->createTextureFromImage(m_image, opts);
-    if (!tex) {
-      delete node;
-      return nullptr;
-    }
-    node->setTexture(tex);
   }
 
   QRectF dst(0.0, 0.0, width(), height());
@@ -374,8 +361,56 @@ QSGNode* ImageView::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*) {
     const qreal sh = height() / scale;
     src = QRectF((iw - sw) * 0.5, (ih - sh) * 0.5, sw, sh);
   }
-  node->setSourceRect(src);
-  node->setRect(dst);
+
+  const qreal dpr = window()->effectiveDevicePixelRatio();
+  const int dstPhysW = std::max(1, static_cast<int>(std::lround(dst.width() * dpr)));
+  const int dstPhysH = std::max(1, static_cast<int>(std::lround(dst.height() * dpr)));
+  const QSize targetPx(dstPhysW, dstPhysH);
+  const bool isDownscaled = (src.width() > dstPhysW * 1.02 || src.height() > dstPhysH * 1.02);
+  // For small icons/badges (<= 256px) drawn with Contain/Stretch, area-filter once to exact physical pixels
+  // for crisp 1:1 HiDPI edges; for larger images, enable GPU trilinear mipmaps to prevent aliasing.
+  const bool useExactPrescale =
+      isDownscaled && m_fit != ImageFit::Cover && m_image.width() <= 256 && m_image.height() <= 256;
+  const bool wantMipmaps = isDownscaled && !useExactPrescale;
+
+  if (m_texDirty || (useExactPrescale && targetPx != m_lastRenderPx) || (wantMipmaps != m_lastMipmapped)) {
+    m_texDirty = false;
+    m_lastMipmapped = wantMipmaps;
+    QImage uploadImg = m_image;
+    if (useExactPrescale) {
+      m_lastRenderPx = targetPx;
+      uploadImg = m_image.scaled(targetPx, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    } else {
+      m_lastRenderPx = QSize(m_image.width(), m_image.height());
+    }
+
+    QQuickWindow::CreateTextureOptions opts =
+        uploadImg.hasAlphaChannel() ? QQuickWindow::TextureHasAlphaChannel : QQuickWindow::TextureIsOpaque;
+    if (wantMipmaps) {
+      opts |= QQuickWindow::TextureHasMipmaps;
+    } else if (uploadImg.width() <= 256 && uploadImg.height() <= 256) {
+      opts |= QQuickWindow::TextureCanUseAtlas;
+    }
+    QSGTexture* tex = window()->createTextureFromImage(uploadImg, opts);
+    if (!tex) {
+      delete node;
+      return nullptr;
+    }
+    node->setMipmapFiltering(wantMipmaps ? QSGTexture::Linear : QSGTexture::None);
+    node->setTexture(tex);
+  }
+
+  if (useExactPrescale) {
+    const QPointF sceneOrigin = mapToScene(QPointF(0.0, 0.0));
+    const qreal snappedX = std::round((sceneOrigin.x() + dst.x()) * dpr) / dpr - sceneOrigin.x();
+    const qreal snappedY = std::round((sceneOrigin.y() + dst.y()) * dpr) / dpr - sceneOrigin.y();
+    node->setSourceRect(QRectF(0.0, 0.0, m_lastRenderPx.width(), m_lastRenderPx.height()));
+    node->setRect(QRectF(snappedX, snappedY, static_cast<qreal>(m_lastRenderPx.width()) / dpr,
+                         static_cast<qreal>(m_lastRenderPx.height()) / dpr));
+  } else {
+    node->setSourceRect(src);
+    node->setRect(dst);
+  }
   return node;
 }
 

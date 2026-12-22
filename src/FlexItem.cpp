@@ -80,9 +80,7 @@ static QPixmap buildDragBadgePixmap(const DragPayload& payload, qreal dpr) {
              ? QFileInfo(payload.urls.first().toLocalFile()).fileName()
              : QStringLiteral("%1 items").arg(payload.urls.size()));
 
-  QFont font(Theme::instance().fontFamily());
-  font.setPixelSize(Tokens::Type::BodySm);
-  font.setWeight(QFont::Medium);
+  const QFont font = Theme::instance().uiFont(Tokens::Type::BodySm, QFont::Medium);
   const QFontMetrics fm(font);
   const QString elided = fm.elidedText(label, Qt::ElideMiddle, 210);
   const int textW = fm.horizontalAdvance(elided);

@@ -256,9 +256,7 @@ CheckBox::CheckBox(QQuickItem* parent)
 
   auto* lbl = new QQuickText(this);
   lbl->setTextFormat(QQuickText::PlainText);
-  QFont f(Theme::instance().fontFamily());
-  f.setPixelSize(Tokens::Type::BodySm);
-  lbl->setFont(f);
+  lbl->setFont(Theme::instance().uiFont(Tokens::Type::BodySm));
   lbl->setVAlign(QQuickText::AlignVCenter);
   m_label = lbl;
 
@@ -692,9 +690,7 @@ ComboBox::ComboBox(QQuickItem* parent)
 
   auto* lbl = new QQuickText(this);
   lbl->setTextFormat(QQuickText::PlainText);
-  QFont f(Theme::instance().fontFamily());
-  f.setPixelSize(Tokens::Type::BodySm);
-  lbl->setFont(f);
+  lbl->setFont(Theme::instance().uiFont(Tokens::Type::BodySm));
   lbl->setVAlign(QQuickText::AlignVCenter);
   lbl->setElideMode(QQuickText::ElideRight);
   m_label = lbl;

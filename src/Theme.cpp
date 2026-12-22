@@ -227,6 +227,28 @@ void Theme::setMonoFontFamily(const QString& family) {
   emit changed();
 }
 
+void Theme::configureUiFont(QFont& font) {
+  font.setStyleStrategy(
+      static_cast<QFont::StyleStrategy>(QFont::PreferAntialias | QFont::NoSubpixelAntialias));
+  font.setHintingPreference(QFont::PreferVerticalHinting);
+}
+
+QFont Theme::uiFont(int pixelSize, QFont::Weight weight) const {
+  QFont f(m_fontFamily);
+  configureUiFont(f);
+  f.setPixelSize(pixelSize);
+  f.setWeight(weight);
+  return f;
+}
+
+QFont Theme::monoFont(int pixelSize, QFont::Weight weight) const {
+  QFont f(m_monoFontFamily);
+  configureUiFont(f);
+  f.setPixelSize(pixelSize);
+  f.setWeight(weight);
+  return f;
+}
+
 void Theme::setIconTheme(const QString& theme) {
   const QString trimmed = theme.trimmed();
   if (trimmed.isEmpty() || m_iconTheme == trimmed) return;

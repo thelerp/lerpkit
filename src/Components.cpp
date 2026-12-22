@@ -40,9 +40,7 @@ QString formatWrappedFilename(const QString& name, int fontPx, qreal maxLineWidt
                               int maxLines, QFont::Weight weight) {
   if (name.isEmpty() || maxLineWidth <= 12.0 || maxLines <= 0) return name;
 
-  QFont f(Theme::instance().fontFamily());
-  f.setPixelSize(fontPx);
-  f.setWeight(weight);
+  const QFont f = Theme::instance().uiFont(fontPx, weight);
 
   const qreal safeW = std::max<qreal>(12.0, maxLineWidth - 2.0);
   QTextLayout layout(name, f);

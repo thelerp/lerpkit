@@ -236,9 +236,7 @@ Label::Label(QQuickItem* parent)
   auto* t = new QQuickText(this);
   // CRITICAL: Lock PlainText so QQuickText::loadResource never dereferences null qmlContext!
   t->setTextFormat(QQuickText::PlainText);
-  QFont f(Theme::instance().fontFamily());
-  f.setPixelSize(Tokens::Type::Body);
-  t->setFont(f);
+  t->setFont(Theme::instance().uiFont(Tokens::Type::Body));
   t->setElideMode(QQuickText::ElideRight);
   t->setMaximumLineCount(1);
   t->setVAlign(QQuickText::AlignVCenter);

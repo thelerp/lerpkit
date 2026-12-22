@@ -103,15 +103,25 @@ void syncWindowPopupShadow(Window* win, QQuickItem* popupContent);
 
 inline void applyFontFamily(QQuickText* txt, const QString& family) {
   QFont f = txt->font();
-  if (f.family() == family) return;
+  if (f.family() == family &&
+      f.hintingPreference() == QFont::PreferVerticalHinting &&
+      (f.styleStrategy() & QFont::NoSubpixelAntialias)) {
+    return;
+  }
   f.setFamily(family);
+  Theme::configureUiFont(f);
   txt->setFont(f);
 }
 
 inline void applyFontFamily(QQuickTextInput* inp, const QString& family) {
   QFont f = inp->font();
-  if (f.family() == family) return;
+  if (f.family() == family &&
+      f.hintingPreference() == QFont::PreferVerticalHinting &&
+      (f.styleStrategy() & QFont::NoSubpixelAntialias)) {
+    return;
+  }
   f.setFamily(family);
+  Theme::configureUiFont(f);
   inp->setFont(f);
 }
 

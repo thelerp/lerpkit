@@ -181,6 +181,11 @@ public:
   void setSerifFontFamily(const QString& family);
   [[nodiscard]] const QString& monoFontFamily() const noexcept { return m_monoFontFamily; }
   void setMonoFontFamily(const QString& family);
+  static void configureUiFont(QFont& font);
+  [[nodiscard]] QFont uiFont(int pixelSize = Tokens::Type::Body,
+                             QFont::Weight weight = QFont::Normal) const;
+  [[nodiscard]] QFont monoFont(int pixelSize = Tokens::Type::Label,
+                               QFont::Weight weight = QFont::Normal) const;
   [[nodiscard]] const QString& iconTheme() const noexcept { return m_iconTheme; }
   void setIconTheme(const QString& theme);
   [[nodiscard]] bool reduceMotion() const noexcept { return m_reduceMotion; }
@@ -914,6 +919,7 @@ private:
   ImageFit m_fit = ImageFit::Contain;
   qreal m_radius = 0.0;
   QSize m_lastRenderPx;
+  bool m_lastMipmapped = false;
   bool m_texDirty = true;
 };
 

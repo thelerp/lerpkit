@@ -492,14 +492,15 @@ void Window::keyReleaseEvent(QKeyEvent* ev) {
 
 // Runtime Helpers (SharedRhiRenderLoop QRhi prewarm)
 void configureProcessDefaults() {
-  // Exact fractional HiDPI pass-through (1.25x / 1.5x / 1.75x) + analytic GPU CurveTextRendering
-  // (eliminates NativeTextRendering nearest-neighbor 1px stem drops at fractional DPR!).
-  // All LerpKit primitives (ContinuousRect 1px AA feather, DropShadowItem Gaussian SDF,
-  // LiquidGlass shader, CurveTextRendering, 1:1 pixel-snapped Icons) anti-alias analytically
-  // without full-window hardware MSAA, avoiding ~150-250 MiB/window 4x MSAA VRAM usage at 4K.
+  // Exact fractional HiDPI pass-through (1.25x / 1.5x / 1.75x).
+  // LerpKit primitives (ContinuousRect 1px AA feather, DropShadowItem Gaussian SDF,
+  // LiquidGlass shader, grayscale FreeType hinted text, 1:1 pixel-snapped Icons)
+  // anti-alias without full-window hardware MSAA.
   QGuiApplication::setHighDpiScaleFactorRoundingPolicy(
       Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
-  QQuickWindow::setTextRenderType(QQuickWindow::CurveTextRendering);
+  // Grayscale vertical-hinted FreeType rendering matches GTK4/Pango crispness
+  // across fractional HiDPI scales without RGB subpixel fringing on dark surfaces.
+  QQuickWindow::setTextRenderType(QQuickWindow::NativeTextRendering);
 
   QSurfaceFormat fmt = QSurfaceFormat::defaultFormat();
   if (const int msaa = qEnvironmentVariableIntValue("LERPKIT_MSAA"); msaa > 0) {
@@ -515,12 +516,13 @@ void configureProcessDefaults() {
 void installAndPrewarmSharedRhi() {
   auto* loop = lerpos::runtime::installSharedRenderLoop(/*shareRenderContext=*/true);
   {
-    QFont f(Theme::instance().fontFamily());
-    f.setPixelSize(Tokens::Type::Body);
-    volatile int h1 = QFontMetrics(f).height();
-    QFont mono(Theme::instance().monoFontFamily());
-    mono.setPixelSize(Tokens::Type::Label);
-    volatile int h2 = QFontMetrics(mono).height();
+    QFont appFont = QGuiApplication::font();
+    appFont.setFamily(Theme::instance().fontFamily());
+    Theme::configureUiFont(appFont);
+    QGuiApplication::setFont(appFont);
+
+    volatile int h1 = QFontMetrics(Theme::instance().uiFont(Tokens::Type::Body)).height();
+    volatile int h2 = QFontMetrics(Theme::instance().monoFont(Tokens::Type::Label)).height();
     Q_UNUSED(h1);
     Q_UNUSED(h2);
   }

@@ -287,10 +287,8 @@ void Avatar::paint(QPainter* p) {
     p->fillRect(r, fill);
     const QString init = m_showInitials ? computeInitials() : QString();
     if (!init.isEmpty()) {
-      QFont f(Theme::instance().fontFamily());
-      f.setPixelSize(std::max(10, static_cast<int>(std::round(d * 0.38))));
-      f.setWeight(QFont::DemiBold);
-      p->setFont(f);
+      p->setFont(Theme::instance().uiFont(
+          std::max(10, static_cast<int>(std::round(d * 0.38))), QFont::DemiBold));
       p->setPen(Theme::readableOn(fill));
       p->drawText(r, Qt::AlignCenter, init);
     }
@@ -484,10 +482,7 @@ void ProgressBar::paint(QPainter* p) {
                               ? (m_indeterminate ? QStringLiteral("Working…")
                                                  : QStringLiteral("%1%").arg(static_cast<int>(std::round(m_fraction * 100.0))))
                               : m_text;
-    QFont f(Theme::instance().fontFamily());
-    f.setPixelSize(Tokens::Type::Caption);
-    f.setWeight(QFont::Medium);
-    p->setFont(f);
+    p->setFont(Theme::instance().uiFont(Tokens::Type::Caption, QFont::Medium));
     p->setPen(resolveColor(ColorRole::TextMuted));
     p->drawText(QRectF(0.0, 0.0, width(), 14.0), Qt::AlignLeft | Qt::AlignVCenter, label);
     barY = 18.0;
