@@ -424,13 +424,12 @@ vec3 glassApplyKeyFillRim(vec3 col, vec2 gRaw, vec2 light, float depthDp, float 
     col = max(col * (1.0 + (negBias * negH) * (3.0 - 2.0 * clamp(col, 0.0, 1.0))), vec3(0.0));
 
     // Anti-aliased specular rim band + lit 12:00/6:00 Hermite highlight shoulder.
-    float fwDp     = max(aaDp, 0.35);
-    float rimW     = mix(0.95, 1.45, dirLit);
-    float tRim     = clamp(depthDp / rimW, 0.0, 1.0);
-    float bandFall = mix(tRim < 1.0 ? 1.0 : 0.0, 1.0 - tRim, 0.80);
-    float razorLip = bandFall
-                   * clamp(depthDp / fwDp + 0.5, 0.0, 1.0)
-                   * clamp((rimW - depthDp) / fwDp + 0.5, 0.0, 1.0);
+    float fwDp      = max(aaDp, 0.40);
+    float rimW      = max(mix(0.98, 1.48, dirLit), fwDp * 1.45);
+    float tRim      = clamp(depthDp / rimW, 0.0, 1.0);
+    float innerEdge = 1.0 - smoothstep(rimW - fwDp * 0.85, rimW + fwDp * 0.65, depthDp);
+    float bandFall  = mix(innerEdge, 1.0 - smoothstep(0.0, 1.0, tRim), 0.72);
+    float razorLip  = bandFall * innerEdge;
     float shoulder = smoothstep(0.02, 0.35, depthDp)
                    * exp(-pow(max(depthDp - 0.50, 0.0) / 1.95, 1.35))
                    * pow(dirLit, 1.35) * 0.24;
@@ -490,7 +489,7 @@ void main() {
     vec2  gRaw, g;
     liquidShapeSdf(ext, rPx, pos, tintParams.w, p.ovalization, sd, gRaw, g);
 
-    float aa        = max(fwidth(sd) * 0.72, 0.65);
+    float aa        = max(max(fwidth(sd) * 0.75, (abs(gRaw.x) + abs(gRaw.y)) * 0.72), 0.80);
     float edgeAlpha = 1.0 - smoothstep(-aa, aa, sd);
     if (edgeAlpha <= 1e-4) {
         fragColor = vec4(0.0);
