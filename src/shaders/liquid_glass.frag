@@ -638,15 +638,19 @@ void main() {
         col = liquidApplyFaceMatrix(refracted, tintParams.x, tintParams.y, p, luma);
 
         if (p.isRegular && strength > 1e-4) {
-            float bleedH    = 55.0 * sizeFrac;
-            vec2  bleedPx   = g * (liquidQc(depthDp, bleedH, bleedH) * pxScale);
-            vec2  uvBleed   = baseUV + bleedPx.x * dx + bleedPx.y * dy;
-            vec4  cBleed    = sampleBlurredBackdrop(uvBleed, dx, dy, uvMin, uvMax, max(baseBlurPx * 1.8, 20.0 * pxScale));
-            vec3  bleedRgb  = liquidYccComposite(liquidUnpremul(cBleed), 0.75, 0.125, 1.10, vec4(0.0));
-            float faceLuma  = clamp(dot(col, vec3(0.2125, 0.7154, 0.0721)), 0.0, 1.0);
-            float bleedTerm = dark > 0.5 ? (1.0 - faceLuma) : faceLuma;
-            float bleedW    = pow(bleedTerm * bleedTerm, 2.0) * 0.24 * strength;
-            col             = mix(col, bleedRgb, clamp(bleedW, 0.0, 0.45));
+            float bleedH   = 55.0 * sizeFrac;
+            float bleedAmt = liquidQc(depthDp, bleedH, bleedH);
+            if (bleedAmt > 1e-3) {
+                float bleedEnv  = bleedAmt / max(bleedH, 1.0);
+                vec2  bleedPx   = g * (bleedAmt * pxScale);
+                vec2  uvBleed   = baseUV + bleedPx.x * dx + bleedPx.y * dy;
+                vec4  cBleed    = sampleBlurredBackdrop(uvBleed, dx, dy, uvMin, uvMax, max(baseBlurPx * 1.8, 20.0 * pxScale));
+                vec3  bleedRgb  = liquidYccComposite(liquidUnpremul(cBleed), 0.75, 0.125, 1.10, vec4(0.0));
+                float faceLuma  = clamp(dot(col, vec3(0.2125, 0.7154, 0.0721)), 0.0, 1.0);
+                float bleedTerm = dark > 0.5 ? (1.0 - faceLuma) : faceLuma;
+                float bleedW    = pow(bleedTerm * bleedTerm, 2.0) * 0.24 * bleedEnv * strength;
+                col             = mix(col, bleedRgb, clamp(bleedW, 0.0, 0.45));
+            }
         }
 
         bodyAlpha = max(bgAlpha, tintColor.a);
