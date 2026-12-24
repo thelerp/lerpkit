@@ -49,6 +49,16 @@ std::mutex& backdropConnMutex() {
   return s_mu;
 }
 
+void configureBackdropLayer(QQuickItem* source) {
+  if (!source || !source->window()) return;
+  auto* layer = QQuickItemPrivate::get(source)->layer();
+  if (!source->isTextureProvider()) {
+    layer->setEnabled(true);
+    layer->setSmooth(true);
+  }
+  layer->setMipmap(true);
+}
+
 void refreshSubtreeGlassGroups(QQuickItem* root) {
   if (!root) return;
   if (auto* surf = qobject_cast<LiquidGlassSurface*>(root)) {
@@ -108,44 +118,62 @@ LiquidGlassConfig glassPreset(GlassStyle style, bool dark, const QColor& tintOve
     break;
 
   case GlassStyle::Regular:
-    // Balanced Apple macOS 26 & hyprlerp Liquid Glass (toolbar pills, cards, floating HUDs).
+    // Adaptive frosted Liquid Glass (Spotlight, toolbars, cards, popovers).
     cfg.strength = 1.0;
-    cfg.rim = dark ? 0.56 : 0.64;
-    cfg.splay = 0.40;
-    cfg.bezelWidth = 22.0;
+    cfg.rim = dark ? 0.54 : 0.62;
+    cfg.splay = 0.52;
+    cfg.bezelWidth = 24.0;
     cfg.thickness = 28.0;
-    cfg.dispersion = 0.06;
-    cfg.tint = dark ? 0.34 : 0.28;
-    cfg.saturation = 1.28;
-    cfg.grain = 0.008;
-    cfg.bodyOpacity = dark ? 0.80 : 0.86;
+    cfg.dispersion = 0.055;
+    cfg.blurRadius = 24.0;
+    cfg.tint = dark ? 0.46 : 0.40;
+    cfg.saturation = dark ? 1.18 : 1.24;
+    cfg.grain = 0.004;
+    cfg.bodyOpacity = dark ? 0.82 : 0.86;
     break;
 
   case GlassStyle::Clear:
-    // High-translucency crisp specular glass (Control Center tiles, floating media overlays).
+    // Mode-invariant crystal Liquid Glass (Dock, tooltips, floating media overlays).
     cfg.strength = 1.0;
-    cfg.rim = dark ? 0.78 : 0.88;
-    cfg.splay = 0.46;
-    cfg.bezelWidth = 24.0;
-    cfg.thickness = 36.0;
-    cfg.dispersion = 0.075;
-    cfg.tint = dark ? 0.20 : 0.16;
-    cfg.saturation = 1.38;
-    cfg.grain = 0.006;
-    cfg.bodyOpacity = dark ? 0.28 : 0.34;
+    cfg.rim = 0.58;
+    cfg.splay = 0.50;
+    cfg.bezelWidth = 22.0;
+    cfg.thickness = 30.0;
+    cfg.dispersion = 0.065;
+    cfg.blurRadius = 8.0;
+    cfg.tint = 0.07;
+    cfg.saturation = 1.22;
+    cfg.grain = 0.003;
+    cfg.bodyOpacity = 0.24;
+    break;
+
+  case GlassStyle::Control:
+    // Mode-invariant translucent Control Center Liquid Glass.
+    cfg.strength = 1.0;
+    cfg.rim = 0.68;
+    cfg.splay = 0.50;
+    cfg.bezelWidth = 20.0;
+    cfg.thickness = 72.0;
+    cfg.dispersion = 0.0;
+    cfg.blurRadius = 6.5;
+    cfg.tint = 0.08;
+    cfg.saturation = 1.28;
+    cfg.grain = 0.002;
+    cfg.bodyOpacity = 0.36;
     break;
 
   case GlassStyle::Tinted:
-    // Clean, natural Apple WWDC25 tinted glass (Calculator keys, primary pills):
-    // pure flat interior + razor 0.95dp crystalline reflection rim + focused neighbor optics.
+    // Tinted Liquid Glass (primary controls, keypad pills).
+    // pure flat interior + razor crystalline meniscus + focused neighbor optics.
     cfg.strength = 1.0;
-    cfg.rim = dark ? 0.38 : 0.44;
-    cfg.splay = 0.72;
+    cfg.rim = dark ? 0.42 : 0.48;
+    cfg.splay = 0.68;
     cfg.bezelWidth = 16.0;
     cfg.thickness = 20.0;
     cfg.dispersion = 0.04;
+    cfg.blurRadius = 12.5;
     cfg.tint = dark ? 0.68 : 0.62;
-    cfg.saturation = 1.24;
+    cfg.saturation = 1.28;
     cfg.grain = 0.0;
     cfg.bodyOpacity = 1.0;
     break;
@@ -153,15 +181,16 @@ LiquidGlassConfig glassPreset(GlassStyle style, bool dark, const QColor& tintOve
   case GlassStyle::Subtle:
     // Subtle rim and translucent edge (dark toolbar capsules, chrome orbs).
     cfg.strength = 0.90;
-    cfg.rim = dark ? 0.36 : 0.44;
-    cfg.splay = 0.68;
+    cfg.rim = dark ? 0.40 : 0.48;
+    cfg.splay = 0.64;
     cfg.bezelWidth = 16.0;
-    cfg.thickness = 20.0;
+    cfg.thickness = 18.0;
     cfg.dispersion = 0.035;
-    cfg.tint = dark ? 0.30 : 0.24;
-    cfg.saturation = 1.18;
+    cfg.blurRadius = 14.0;
+    cfg.tint = dark ? 0.34 : 0.28;
+    cfg.saturation = 1.24;
     cfg.grain = 0.0;
-    cfg.bodyOpacity = dark ? 0.54 : 0.68;
+    cfg.bodyOpacity = dark ? 0.56 : 0.70;
     break;
   }
   return cfg;
@@ -189,7 +218,7 @@ struct alignas(16) LiquidGlassUniforms {
   float lightAndPointer[4];       // offset 160: xy = lightDir, zw = pointerPos (dp)
   float pointerAndState[4];       // offset 176: x = pointerActive, y = hover, z = press, w = flipY
   float backdropRect[4];          // offset 192: xy = UV origin, zw = UV size
-  float neighborMeta[4];          // offset 208: x = count, y = bleedStrength, zw = unused
+  float neighborMeta[4];          // offset 208: x = count, y = bleedStrength, z = blurRadius (dp), w = styleMode
   float neighborGeom[6][4];       // offset 224: xy = center (local dp), zw = halfSize (dp)
   float neighborColor[6][4];      // offset 320: rgb = neighbor color, a = emission weight
 };
@@ -233,24 +262,25 @@ QSGTexture* dummyBackdropTexture(QQuickWindow* win) {
 
 // Compute ambient + pointer-steered light direction (ported from hyprlerp Liquid.cpp:89-111).
 QPointF computeLightDirection(qreal w, qreal h, QPointF pointerDp, bool hasPointer) {
-  constexpr double kAmb = -0.70710678;
+  constexpr double kAmbX = 0.0;
+  constexpr double kAmbY = -1.0;
   if (!hasPointer || w <= 0.0 || h <= 0.0) {
-    return QPointF(kAmb, kAmb);
+    return QPointF(kAmbX, kAmbY);
   }
   const double dx = pointerDp.x() - w * 0.5;
   const double dy = pointerDp.y() - h * 0.5;
   const double dist = std::hypot(dx, dy);
-  if (dist < 1e-3) return QPointF(kAmb, kAmb);
+  if (dist < 1e-3) return QPointF(kAmbX, kAmbY);
 
   const double reach = std::max(std::max(w, h) * 1.25, 260.0);
   const double weight = 0.24 * std::exp(-dist / reach);
   const double dirX = dx / dist;
   const double dirY = dy / dist;
 
-  const double bx = kAmb + (dirX - kAmb) * weight;
-  const double by = std::min(-0.25, kAmb + (dirY - kAmb) * weight);
+  const double bx = kAmbX + (dirX - kAmbX) * weight;
+  const double by = std::min(-0.25, kAmbY + (dirY - kAmbY) * weight);
   const double len = std::hypot(bx, by);
-  return len > 1e-4 ? QPointF(bx / len, by / len) : QPointF(kAmb, kAmb);
+  return len > 1e-4 ? QPointF(bx / len, by / len) : QPointF(kAmbX, kAmbY);
 }
 
 class LiquidGlassMaterial final : public QSGMaterial {
@@ -292,7 +322,7 @@ public:
     float saturation = 1.25f;
     float grain = 0.0f;
     float continuousCurve = 1.0f;
-    float lightX = -0.70710678f, lightY = -0.70710678f;
+    float lightX = 0.0f, lightY = -1.0f;
     float ptrX = 0.0f, ptrY = 0.0f;
     float ptrActive = 0.0f;
     float hoverFactor = 0.0f;
@@ -301,6 +331,8 @@ public:
     float backdropUv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
     float neighborCount = 0.0f;
     float neighborBleedStrength = 1.0f;
+    float blurRadius = 22.0f;
+    float styleMode = 0.0f;
     float neighborGeom[kMaxGlassNeighbors][4] = {};
     float neighborColor[kMaxGlassNeighbors][4] = {};
   };
@@ -374,8 +406,8 @@ public:
 
     u.neighborMeta[0] = s.neighborCount;
     u.neighborMeta[1] = s.neighborBleedStrength;
-    u.neighborMeta[2] = 0.0f;
-    u.neighborMeta[3] = 0.0f;
+    u.neighborMeta[2] = s.blurRadius;
+    u.neighborMeta[3] = s.styleMode;
     std::memcpy(u.neighborGeom, s.neighborGeom, sizeof(u.neighborGeom));
     std::memcpy(u.neighborColor, s.neighborColor, sizeof(u.neighborColor));
 
@@ -389,6 +421,9 @@ public:
     const auto* mat = static_cast<const LiquidGlassMaterial*>(newMat);
     if (mat->texture) {
       mat->texture->setFiltering(QSGTexture::Linear);
+      if (mat->texture->hasMipmaps()) {
+        mat->texture->setMipmapFiltering(QSGTexture::Linear);
+      }
       mat->texture->setHorizontalWrapMode(QSGTexture::ClampToEdge);
       mat->texture->setVerticalWrapMode(QSGTexture::ClampToEdge);
       *texture = mat->texture;
@@ -424,7 +459,11 @@ LiquidGlassSurface::~LiquidGlassSurface() {
 
 QColor LiquidGlassSurface::effectiveTintColor() const {
   if (m_config.tintColor.isValid()) return m_config.tintColor;
+  if (m_config.style == GlassStyle::Control) return QColor(19, 20, 24);
   const bool dark = Theme::instance().isDark();
+  if (m_backdropSource) {
+    return dark ? QColor(23, 23, 26) : QColor(247, 247, 249);
+  }
   return dark ? resolveColor(ColorRole::SurfaceHigh) : resolveColor(ColorRole::Surface);
 }
 
@@ -584,11 +623,7 @@ void LiquidGlassSurface::setBackdropSource(QQuickItem* source) {
   disconnectBackdropSignals();
   m_backdropSource = source;
   if (source) {
-    if (source->window() && !source->isTextureProvider()) {
-      auto* layer = QQuickItemPrivate::get(source)->layer();
-      layer->setEnabled(true);
-      layer->setSmooth(true);
-    }
+    configureBackdropLayer(source);
     connectBackdropSignals();
   }
   update();
@@ -653,11 +688,7 @@ void LiquidGlassSurface::itemChange(ItemChange change, const ItemChangeData& val
   if (change == ItemSceneChange || change == ItemDevicePixelRatioHasChanged ||
       change == ItemVisibleHasChanged) {
     if (change == ItemSceneChange && m_backdropSource && window()) {
-      if (m_backdropSource->window() && !m_backdropSource->isTextureProvider()) {
-        auto* layer = QQuickItemPrivate::get(m_backdropSource.data())->layer();
-        layer->setEnabled(true);
-        layer->setSmooth(true);
-      }
+      configureBackdropLayer(m_backdropSource.data());
       connectBackdropSignals();
     }
     update();
@@ -777,6 +808,16 @@ QSGNode* LiquidGlassSurface::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeDa
   // Collect up to 6 closest optical neighbors inside the shared LiquidGlassGroup
   s.neighborCount = 0.0f;
   s.neighborBleedStrength = dark ? 1.15f : 0.85f;
+  s.blurRadius = static_cast<float>(std::clamp<qreal>(m_config.blurRadius, 0.0, 80.0));
+  switch (m_config.style) {
+  case GlassStyle::Clear:   s.styleMode = 1.0f; break;
+  case GlassStyle::Control: s.styleMode = 2.0f; break;
+  case GlassStyle::Tinted:
+  case GlassStyle::Subtle:  s.styleMode = 3.0f; break;
+  case GlassStyle::Regular:
+  case GlassStyle::None:
+  default:                  s.styleMode = 0.0f; break;
+  }
   std::memset(s.neighborGeom, 0, sizeof(s.neighborGeom));
   std::memset(s.neighborColor, 0, sizeof(s.neighborColor));
 

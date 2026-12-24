@@ -21,7 +21,7 @@ layout(std140, binding = 0) uniform buf {
     vec4 lightAndPointer;  // xy = normalized lightDir, zw = pointerPos (dp)
     vec4 pointerAndState;  // x = pointerActive, y = hoverFactor, z = pressFactor, w = backdropFlipY
     vec4 backdropRect;     // xy = UV origin in backdropTex, zw = UV size in backdropTex
-    vec4 neighborMeta;     // x = neighborCount (0..6), y = bleedStrength
+    vec4 neighborMeta;     // x = neighborCount (0..6), y = bleedStrength, z = blurRadius (dp), w = styleMode
     vec4 neighborGeom[6];  // xy = center (local dp), zw = halfSize (dp)
     vec4 neighborColor[6]; // rgb = neighbor color, a = emission weight
 };
