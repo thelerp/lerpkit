@@ -348,7 +348,15 @@ void Button::syncVisuals() {
     break;
   }
 
-  const QColor baseBg = m_customBg.isValid() ? m_customBg : resolveColor(bgRole);
+  QColor baseBg = m_customBg.isValid() ? m_customBg : resolveColor(bgRole);
+  if (!m_customBg.isValid() && m_glassBg && m_glassStyle == GlassStyle::Tinted && Theme::instance().isDark()) {
+    switch (m_variant) {
+    case ButtonVariant::Digit:    baseBg = shiftLum(baseBg, 230); break;
+    case ButtonVariant::Operator: baseBg = shiftLum(baseBg, 220); break;
+    case ButtonVariant::Subtle:   if (!m_active) baseBg = shiftLum(baseBg, 180); break;
+    default: break;
+    }
+  }
   QColor bg = baseBg;
   if (m_enabled) {
     if (m_pressed) bg = shiftLum(bg, 128);
