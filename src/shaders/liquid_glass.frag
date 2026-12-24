@@ -351,7 +351,7 @@ void glassCollectNeighborBleed(vec2 gRaw, float depthDp, float luma, float stren
     bleedRgb = vec3(0.0);
     bleedW   = 0.0;
     int nCount = int(neighborMeta.x + 0.5);
-    if (nCount <= 0 || strength <= 1e-4 || depthDp >= 4.5) return;
+    if (nCount <= 0 || strength <= 1e-4 || depthDp >= 14.0) return;
 
     float bleedGain = max(neighborMeta.y, 0.0);
     for (int i = 0; i < 6; ++i) {
@@ -362,27 +362,95 @@ void glassCollectNeighborBleed(vec2 gRaw, float depthDp, float luma, float stren
         vec2  bN   = max(nh - vec2(nr), vec2(0.0));
         vec2  qN   = abs(v_localDp - nc) - bN;
         float dist = length(max(qN, vec2(0.0))) + min(max(qN.x, qN.y), 0.0) - nr;
-        if (dist > 28.0) continue;
+        if (dist > 34.0) continue;
 
-        float proj = dot(nc - v_localDp, gRaw);
-        if (proj <= 0.0 || proj > 64.0) continue;
+        vec2  rel    = nc - v_localDp;
+        float relLen = length(rel);
+        if (relLen <= 1e-4) continue;
+        float align = dot(rel / relLen, gRaw);
+        if (align <= 0.0) continue;
 
-        vec2  hitPt   = v_localDp + gRaw * max(proj - nr * 0.25, 0.0);
-        vec2  hq      = abs(hitPt - nc) - bN;
-        float rayMiss = length(max(hq, vec2(0.0))) + min(max(hq.x, hq.y), 0.0) - nr;
-        float hitCone = 1.0 - smoothstep(-10.0, 3.0, rayMiss);
-        if (hitCone <= 1e-3) continue;
-
-        float prox     = exp(-max(dist, 0.0) / 9.0);
+        // Smooth C-infinity angular lobe + soft distance decay (no hard ray-miss cutoff).
+        float angCone  = pow(align, 2.6);
+        float prox     = exp(-max(dist, 0.0) / 11.0) * (1.0 - smoothstep(26.0, 34.0, dist));
         vec3  nCol     = neighborColor[i].rgb;
         float nEmit    = neighborColor[i].a;
         float nLuma    = dot(nCol, vec3(0.2126, 0.7152, 0.0722));
         float nChroma  = max(max(nCol.r, nCol.g), nCol.b) - min(min(nCol.r, nCol.g), nCol.b);
         float lumaDiff = max(nLuma - luma, 0.0);
-        float w        = hitCone * prox * nEmit * bleedGain * (nChroma * 2.45 + lumaDiff * 0.65 + nLuma * 0.08);
+        float w        = angCone * prox * nEmit * bleedGain * (nChroma * 2.50 + lumaDiff * 0.60 + nLuma * 0.08);
         bleedRgb += nCol * w;
         bleedW   += w;
     }
+}
+
+// Studio-environment diagonal liquid-drop meniscus + neighbor optics for self-lit glass controls
+// (keypad buttons, toolbar orbs, primary pills with no live backdrop texture).
+vec3 glassApplySelfLitMeniscus(vec3 col, vec2 gRaw, vec2 light, float depthDp,
+                               float minDimDp, float luma, float strength,
+                               vec3 neighborBleedRgb, float neighborBleedW, out float rimAmt) {
+    rimAmt = 0.0;
+    if (strength <= 1e-4) return col;
+
+    const vec3 kRimCol = vec3(0.95, 0.97, 1.0);
+    float rim  = clamp(optical.y, 0.0, 2.0) * strength * (1.0 + pointerAndState.y * 0.16 + pointerAndState.z * 0.24);
+    float lDot = dot(gRaw, light);
+
+    // Broad studio catch across 10:30 (TL) and 4:30 (BR) arcs, pinching cleanly to dark ambient refraction at 315° & 135°.
+    float litPos    = smoothstep(0.08, 0.78, max(lDot, 0.0));
+    float litNeg    = smoothstep(0.08, 0.78, max(-lDot, 0.0)) * 0.94;
+    float envSpec   = litPos + litNeg;
+    float shadowArc = 1.0 - clamp(envSpec, 0.0, 1.0);
+
+    // Variable-thickness exponential liquid meniscus dissolving inward with zero hard edge.
+    float rimDepth = mix(0.50, 1.25, clamp(envSpec, 0.0, 1.0));
+    float hairline = exp(-pow(depthDp / rimDepth, 1.45));
+    float rimCore  = exp(-pow(depthDp / 0.80, 1.6));
+
+    float highKey   = smoothstep(0.62, 0.92, luma);
+    float outerLip  = exp(-pow(depthDp / 0.70, 1.8));
+    float darkDip   = rimCore * shadowArc * mix(0.11, 0.14, dark);
+    float lightEdge = outerLip * highKey * (1.0 - dark * 0.45) * mix(0.11, 0.17, shadowArc);
+    col *= 1.0 - clamp(darkDip + lightEdge, 0.0, 0.28);
+
+    float rimMask = hairline * envSpec;
+    if (pointerAndState.x > 0.5) {
+        float pdDp = length(v_localDp - lightAndPointer.zw);
+        float prDp = max(62.0, minDimDp * 0.82);
+        rimMask   += exp(-(pdDp * pdDp) / (prDp * prDp)) * hairline * 0.30;
+    }
+
+    vec3  vivid       = mix(vec3(luma), col, tintParams.y);
+    float rimHeadroom = mix(1.0, 0.72, smoothstep(0.74, 0.98, luma));
+    float chroma      = max(max(col.r, col.g), col.b) - min(min(col.r, col.g), col.b);
+    float spillMix    = mix(0.22, 0.78, smoothstep(0.08, 0.45, chroma));
+    vec3  spillRim    = mix(kRimCol, clamp(vivid * 1.40 + 0.14, 0.0, 1.0), spillMix);
+
+    // Smooth optical neighbor color bleed with soft-knee compression (no flat plateau or radial cliff).
+    if (neighborBleedW > 1e-4) {
+        vec3  bleedHue  = neighborBleedRgb / max(neighborBleedW, 1e-4);
+        float bw        = neighborBleedW / (0.85 + neighborBleedW);
+        float dropShape = pow(bw, 1.15);
+        float dropDepth = mix(1.20, 4.40, dropShape);
+        float radTail   = 1.0 - smoothstep(10.0, 14.0, depthDp);
+        float dropBody  = exp(-pow(depthDp / dropDepth, 1.45)) * radTail;
+        float dropLip   = exp(-pow(depthDp / mix(0.55, 1.65, dropShape), 1.50)) * radTail;
+
+        float bLuma       = dot(bleedHue, vec3(0.2126, 0.7152, 0.0722));
+        vec3  bVivid      = clamp(mix(vec3(bLuma), bleedHue, 1.40), 0.0, 1.0);
+        vec3  darkTarget  = mix(col, max(col * 0.70 + bVivid * 0.58, bVivid * 0.65), 0.85);
+        vec3  lightTarget = mix(col, bVivid, 0.44);
+        col = mix(col, mix(darkTarget, lightTarget, highKey), dropBody * dropShape * 0.58);
+
+        vec3 bleedRim = clamp(bVivid * 1.24 + 0.06, 0.0, 1.0);
+        spillRim = mix(spillRim, bleedRim, clamp(dropShape * 1.10, 0.0, 0.92));
+        rimMask  = max(rimMask, dropLip * dropShape * 0.95);
+    }
+
+    float litRimMask = mix(rimMask, rimMask * smoothstep(0.0, 0.55, depthDp), highKey * (1.0 - dark));
+    rimAmt = clamp(litRimMask * rim * rimHeadroom, 0.0, 0.92);
+    return mix(col, spillRim, rimAmt * 0.42)
+         + spillRim * (rimAmt * 0.54) * (1.0 - clamp(col, 0.0, 1.0) * 0.34);
 }
 
 // Analytic Gaussian-ERF inner ring shadow masked inside the tile.
@@ -449,18 +517,20 @@ vec3 glassApplyKeyFillRim(vec3 col, vec2 gRaw, vec2 light, float depthDp, float 
 
     if (neighborBleedW > 1e-4) {
         vec3  bleedHue  = neighborBleedRgb / max(neighborBleedW, 1e-4);
-        float dropShape = pow(clamp(neighborBleedW, 0.0, 1.0), 1.35);
-        float dropBody  = exp(-pow(depthDp / mix(0.55, 3.05, dropShape), 1.35));
-        float dropLip   = exp(-pow(depthDp / mix(0.45, 1.25, dropShape), 1.45));
+        float bw        = neighborBleedW / (0.85 + neighborBleedW);
+        float dropShape = pow(bw, 1.15);
+        float radTail   = 1.0 - smoothstep(10.0, 14.0, depthDp);
+        float dropBody  = exp(-pow(depthDp / mix(1.20, 4.40, dropShape), 1.45)) * radTail;
+        float dropLip   = exp(-pow(depthDp / mix(0.55, 1.65, dropShape), 1.50)) * radTail;
 
         float bLuma       = dot(bleedHue, vec3(0.2126, 0.7152, 0.0722));
         vec3  bVivid      = clamp(mix(vec3(bLuma), bleedHue, 1.35), 0.0, 1.0);
-        vec3  darkTarget  = max(col * 0.62 + bVivid * 0.74, bVivid * 0.86);
-        vec3  lightTarget = mix(col, bVivid, 0.52);
-        col = mix(col, mix(darkTarget, lightTarget, highKey), dropBody * dropShape * 0.70);
+        vec3  darkTarget  = mix(col, max(col * 0.70 + bVivid * 0.58, bVivid * 0.65), 0.85);
+        vec3  lightTarget = mix(col, bVivid, 0.44);
+        col = mix(col, mix(darkTarget, lightTarget, highKey), dropBody * dropShape * 0.58);
 
-        rimCol  = mix(rimCol, clamp(bVivid * 1.24 + 0.06, 0.0, 1.0), clamp(dropShape * 1.20, 0.0, 0.97));
-        rimMask = max(rimMask, dropLip * dropShape * 1.05);
+        rimCol  = mix(rimCol, clamp(bVivid * 1.22 + 0.06, 0.0, 1.0), clamp(dropShape * 1.10, 0.0, 0.92));
+        rimMask = max(rimMask, dropLip * dropShape * 0.95);
     }
 
     float rimGain = p.isControl ? 0.96 : (p.isLightRegular ? 1.02 : (p.isClear ? 0.96 : 0.84));
@@ -599,11 +669,15 @@ void main() {
     float neighborBleedW;
     glassCollectNeighborBleed(gRaw, depthDp, luma, strength, neighborBleedRgb, neighborBleedW);
 
-    col = glassApplyRingShadow(col, ext, rPx, pos, pxScale, depthDp, strength, p);
-
     float rimAmt;
-    col = glassApplyKeyFillRim(col, gRaw, light, depthDp, aa / pxScale, minDimDp, luma, strength, p,
-                               neighborBleedRgb, neighborBleedW, rimAmt);
+    if (hasBackdrop > 0.5) {
+        col = glassApplyRingShadow(col, ext, rPx, pos, pxScale, depthDp, strength, p);
+        col = glassApplyKeyFillRim(col, gRaw, light, depthDp, aa / pxScale, minDimDp, luma, strength, p,
+                                   neighborBleedRgb, neighborBleedW, rimAmt);
+    } else {
+        col = glassApplySelfLitMeniscus(col, gRaw, light, depthDp, minDimDp, luma, strength,
+                                        neighborBleedRgb, neighborBleedW, rimAmt);
+    }
 
     col = liquidApplyGrain(col, tintParams.z);
 

@@ -163,17 +163,17 @@ LiquidGlassConfig glassPreset(GlassStyle style, bool dark, const QColor& tintOve
     break;
 
   case GlassStyle::Tinted:
-    // Tinted Liquid Glass (primary controls, keypad pills).
-    // pure flat interior + razor crystalline meniscus + focused neighbor optics.
+    // Tinted Liquid Glass (primary controls, keypad pills):
+    // clean flat interior + diagonal crystalline meniscus + focused neighbor optics.
     cfg.strength = 1.0;
-    cfg.rim = dark ? 0.42 : 0.48;
-    cfg.splay = 0.68;
+    cfg.rim = dark ? 0.38 : 0.44;
+    cfg.splay = 0.72;
     cfg.bezelWidth = 16.0;
     cfg.thickness = 20.0;
     cfg.dispersion = 0.04;
     cfg.blurRadius = 12.5;
     cfg.tint = dark ? 0.68 : 0.62;
-    cfg.saturation = 1.28;
+    cfg.saturation = 1.24;
     cfg.grain = 0.0;
     cfg.bodyOpacity = 1.0;
     break;
@@ -181,16 +181,16 @@ LiquidGlassConfig glassPreset(GlassStyle style, bool dark, const QColor& tintOve
   case GlassStyle::Subtle:
     // Subtle rim and translucent edge (dark toolbar capsules, chrome orbs).
     cfg.strength = 0.90;
-    cfg.rim = dark ? 0.40 : 0.48;
-    cfg.splay = 0.64;
+    cfg.rim = dark ? 0.36 : 0.44;
+    cfg.splay = 0.68;
     cfg.bezelWidth = 16.0;
-    cfg.thickness = 18.0;
+    cfg.thickness = 20.0;
     cfg.dispersion = 0.035;
     cfg.blurRadius = 14.0;
-    cfg.tint = dark ? 0.34 : 0.28;
-    cfg.saturation = 1.24;
+    cfg.tint = dark ? 0.30 : 0.24;
+    cfg.saturation = 1.18;
     cfg.grain = 0.0;
-    cfg.bodyOpacity = dark ? 0.56 : 0.70;
+    cfg.bodyOpacity = dark ? 0.54 : 0.68;
     break;
   }
   return cfg;
@@ -260,10 +260,11 @@ QSGTexture* dummyBackdropTexture(QQuickWindow* win) {
   return tex;
 }
 
-// Compute ambient + pointer-steered light direction (ported from hyprlerp Liquid.cpp:89-111).
-QPointF computeLightDirection(qreal w, qreal h, QPointF pointerDp, bool hasPointer) {
-  constexpr double kAmbX = 0.0;
-  constexpr double kAmbY = -1.0;
+// Compute ambient + pointer-steered light direction:
+// vertical 12:00/6:00 for backdrop-refracting panels, diagonal 10:30/4:30 for self-lit controls.
+QPointF computeLightDirection(qreal w, qreal h, QPointF pointerDp, bool hasPointer, bool hasBackdrop) {
+  const double kAmbX = hasBackdrop ? 0.0 : -0.7071067811865476;
+  const double kAmbY = hasBackdrop ? -1.0 : -0.7071067811865476;
   if (!hasPointer || w <= 0.0 || h <= 0.0) {
     return QPointF(kAmbX, kAmbY);
   }
@@ -757,7 +758,7 @@ QSGNode* LiquidGlassSurface::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeDa
       : 1.0;
 
   const bool ptrActive = m_config.interactiveLight && m_pointerActive;
-  const QPointF light = computeLightDirection(w, h, m_pointerPos, ptrActive);
+  const QPointF light = computeLightDirection(w, h, m_pointerPos, ptrActive, hasLiveBackdrop);
 
   auto& s = mat->state;
   s.dpr = static_cast<float>(dpr);

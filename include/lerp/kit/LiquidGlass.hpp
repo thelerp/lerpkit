@@ -14,9 +14,9 @@ enum class GlassStyle {
   None,    // Standard flat ContinuousRect (Liquid Glass disabled)
   Regular, // Adaptive frosted Liquid Glass (Spotlight, toolbars, cards, popovers)
   Clear,   // Mode-invariant crystal Liquid Glass (Dock, media overlays, HUDs)
-  Control, // Mode-invariant translucent Control Center Liquid Glass
   Tinted,  // Richly tinted glass with Fresnel specular rim (Calculator keys, primary pills)
   Subtle,  // Subtle rim & lens sheen (dark toolbar capsules, subtle chrome buttons)
+  Control, // Mode-invariant translucent Control Center Liquid Glass
 };
 
 struct LiquidGlassConfig {
