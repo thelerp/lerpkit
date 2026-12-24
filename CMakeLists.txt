@@ -114,10 +114,12 @@ add_library(lerpkit SHARED
   include/lerp/kit/Components.hpp
   include/lerp/kit/Widgets.hpp
   include/lerp/kit/AppEntry.hpp
+  include/lerp/kit/AppSettings.hpp
   "${GEN_ICON_HDR}"
   "${GEN_ICON_CPP}"
   "${GEN_LIQUID_SHADER_HDR}"
   ${LERP_LAYER_SHELL_SOURCES}
+  src/AppSettings.cpp
   src/Theme.cpp
   src/Primitives.cpp
   src/FlexItem.cpp
