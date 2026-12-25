@@ -12,6 +12,11 @@ struct SandboxReport {
   int landlockAbi = 0;
   std::string profile;
   std::string detail;
+
+  [[nodiscard]] bool isUnrestrictedProfile() const noexcept {
+    return profile == "disabled" || profile == "unrestricted-launcher" ||
+           profile == "unrestricted-system-settings";
+  }
 };
 
 // Applies per-app process sandboxing (PR_SET_NO_NEW_PRIVS + Linux Landlock FS/NET/SCOPE + TSYNC).

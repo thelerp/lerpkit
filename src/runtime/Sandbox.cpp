@@ -1,5 +1,6 @@
 #include "Sandbox.hpp"
 
+#include <cctype>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -100,13 +101,15 @@ std::uint64_t supportedScopeMask(int abi) {
   return m;
 }
 
-void addPathRule(int rulesetFd, const std::string& path, std::uint64_t access, std::uint64_t handledFs) {
+void addPathRule(int rulesetFd, const std::string& path, std::uint64_t access,
+                 std::uint64_t handledFs, bool followFinalSymlink = false) {
   if (path.empty() || handledFs == 0) return;
-  const int fd = ::open(path.c_str(), O_PATH | O_CLOEXEC);
+  const int flags = O_PATH | O_CLOEXEC | (followFinalSymlink ? 0 : O_NOFOLLOW);
+  const int fd = ::open(path.c_str(), flags);
   if (fd < 0) return;
 
   struct stat st{};
-  if (::fstat(fd, &st) == 0) {
+  if (::fstat(fd, &st) == 0 && (followFinalSymlink || !S_ISLNK(st.st_mode))) {
     if (!S_ISDIR(st.st_mode)) {
       access &= kFsFileOnlyBits;
     }
@@ -121,6 +124,77 @@ void addPathRule(int rulesetFd, const std::string& path, std::uint64_t access, s
   ::close(fd);
 }
 
+std::string normalizePath(const std::string& raw) {
+  if (raw.empty()) return {};
+  std::string norm = std::filesystem::path(raw).lexically_normal().string();
+  while (norm.size() > 1 && norm.back() == '/') norm.pop_back();
+  return norm;
+}
+
+bool isPathWithin(const std::string& path, const std::string& parent) {
+  if (path.empty() || parent.empty()) return false;
+  if (path == parent) return true;
+  if (parent == "/") return path.size() > 1 && path[0] == '/';
+  return path.size() > parent.size() && path.compare(0, parent.size(), parent) == 0 &&
+         path[parent.size()] == '/';
+}
+
+void grantRwWithProtectedSubtrees(int rulesetFd, const std::string& dirPath,
+                                  const std::vector<std::string>& protectedPaths,
+                                  std::uint64_t roAccess, std::uint64_t rwAccess,
+                                  std::uint64_t handledFs, int depth = 0) {
+  const std::string dir = normalizePath(dirPath);
+  if (dir.empty() || depth > 8) return;
+
+  // Never follow symlinks when granting RW subtrees.
+  std::error_code ec;
+  const auto st = std::filesystem::symlink_status(dir, ec);
+  if (ec || !std::filesystem::exists(st) || std::filesystem::is_symlink(st)) return;
+
+  for (const std::string& p : protectedPaths) {
+    if (dir == p) {
+      addPathRule(rulesetFd, dir, roAccess, handledFs, false);
+      return;
+    }
+  }
+
+  bool hasProtectedDescendant = false;
+  if (std::filesystem::is_directory(st)) {
+    for (const std::string& p : protectedPaths) {
+      if (isPathWithin(p, dir)) {
+        hasProtectedDescendant = true;
+        break;
+      }
+    }
+  }
+
+  if (!hasProtectedDescendant) {
+    addPathRule(rulesetFd, dir, rwAccess, handledFs, false);
+    return;
+  }
+
+  addPathRule(rulesetFd, dir, roAccess, handledFs, false);
+  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+    if (ec) break;
+    std::error_code symEc;
+    if (entry.is_symlink(symEc) || symEc) continue;
+    grantRwWithProtectedSubtrees(rulesetFd, entry.path().string(), protectedPaths,
+                                 roAccess, rwAccess, handledFs, depth + 1);
+  }
+}
+
+bool isMultiThreadedProcess() {
+  std::error_code ec;
+  int count = 0;
+  std::filesystem::directory_iterator it("/proc/self/task", ec);
+  if (ec) return true; // Fail closed when thread count cannot be verified.
+  for (const auto& entry : it) {
+    (void)entry;
+    if (++count > 1) return true;
+  }
+  return false;
+}
+
 std::string envOr(const char* name, const std::string& fallback) {
   if (const char* v = std::getenv(name); v && *v) return v;
   return fallback;
@@ -132,6 +206,14 @@ void ensureDirExists(const std::string& dir) {
   std::filesystem::create_directories(dir, ec);
 }
 
+bool isSafeAppName(const std::string& name) {
+  if (name.empty() || name.size() > 32) return false;
+  for (unsigned char c : name) {
+    if (!std::isalnum(c) && c != '-' && c != '_') return false;
+  }
+  return true;
+}
+
 bool enforceRuleset(int rulesetFd, int abi, bool& tsyncUsedOut, std::string& errOut) {
   tsyncUsedOut = false;
   if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
@@ -139,12 +221,18 @@ bool enforceRuleset(int rulesetFd, int abi, bool& tsyncUsedOut, std::string& err
     return false;
   }
 
+  const bool multiThreaded = isMultiThreadedProcess();
   std::uint32_t flags = 0;
 #ifdef LANDLOCK_RESTRICT_SELF_TSYNC
   if (abi >= 8) {
     flags |= LANDLOCK_RESTRICT_SELF_TSYNC;
   }
 #endif
+
+  if (multiThreaded && flags == 0) {
+    errOut = "landlock TSYNC required for multi-threaded process (kernel ABI < 8)";
+    return false;
+  }
 
   if (sysLandlockRestrictSelf(rulesetFd, flags) == 0) {
 #ifdef LANDLOCK_RESTRICT_SELF_TSYNC
@@ -153,8 +241,8 @@ bool enforceRuleset(int rulesetFd, int abi, bool& tsyncUsedOut, std::string& err
     return true;
   }
 
-  // Fallback without TSYNC on kernels that report ABI >= 8 without TSYNC support.
-  if (flags != 0 && errno == EINVAL) {
+  // Fallback without TSYNC ONLY for single-threaded processes (never leave sibling threads unrestricted).
+  if (!multiThreaded && flags != 0 && errno == EINVAL) {
     if (sysLandlockRestrictSelf(rulesetFd, 0) == 0) {
       tsyncUsedOut = false;
       return true;
@@ -224,7 +312,7 @@ SandboxReport applyAppSandbox(const std::string& appName,
   rep.landlockAbi = abi > 0 ? abi : 0;
   if (abi < 1) {
     ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-    rep.applied = true;
+    rep.applied = false;
     rep.detail = "no_new_privs only (Landlock unavailable)";
     return rep;
   }
@@ -233,36 +321,31 @@ SandboxReport applyAppSandbox(const std::string& appName,
   const std::uint64_t supNet = supportedNetMask(abi);
   const std::uint64_t supScope = supportedScopeMask(abi);
 
-  const bool restrictFs = (isCalc || isSysmon || isReadOnlyViewer || isFonts);
+  // Enforce Landlock FS rules on ALL sandboxed profiles (including offline-workspace and
+  // default-offline) so Landlock ABI 1+ always blocks open() on $XDG_RUNTIME_DIR/lerp-admin/bus.token.
+  const bool strictFs = (isCalc || isSysmon || isReadOnlyViewer || isFonts);
 
   landlock_ruleset_attr attr{};
-  attr.handled_access_fs = restrictFs ? supFs : 0;
+  attr.handled_access_fs = supFs;
   // Block all TCP bind/connect for local desktop utilities.
   attr.handled_access_net = supNet;
   // Block cross-domain signals & abstract Unix sockets (except sysmon which needs kill/nvidia-smi).
   attr.scoped = isSysmon ? 0 : supScope;
 
-  // If kernel ABI is too old to handle anything in this profile, still apply NO_NEW_PRIVS.
-  if (attr.handled_access_fs == 0 && attr.handled_access_net == 0 && attr.scoped == 0) {
-    ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-    rep.applied = true;
-    rep.detail = "no_new_privs only (ABI too old for net/scope)";
-    return rep;
-  }
-
   const int rulesetFd = sysLandlockCreateRuleset(&attr, sizeof(attr), 0);
   if (rulesetFd < 0) {
     ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-    rep.applied = true;
+    rep.applied = false;
     rep.detail = std::string("landlock_create_ruleset failed: ") + std::strerror(errno);
     return rep;
   }
 
-  if (restrictFs) {
-    const std::string home = envOr("HOME", "");
-    const std::string runtimeDir = envOr("XDG_RUNTIME_DIR", "/run/user/" + std::to_string(::getuid()));
-    const std::string cacheDir = envOr("XDG_CACHE_HOME", home.empty() ? "/tmp" : (home + "/.cache"));
-    const std::string configDir = envOr("XDG_CONFIG_HOME", home.empty() ? "" : (home + "/.config"));
+  {
+    const std::string home = normalizePath(envOr("HOME", ""));
+    const std::string runtimeDir = normalizePath(envOr("XDG_RUNTIME_DIR", "/run/user/" + std::to_string(::getuid())));
+    const std::string cacheDir = normalizePath(envOr("XDG_CACHE_HOME", home.empty() ? "/tmp" : (home + "/.cache")));
+    const std::string configDir = normalizePath(envOr("XDG_CONFIG_HOME", home.empty() ? "" : (home + "/.config")));
+    const std::string stateDir = normalizePath(envOr("XDG_STATE_HOME", home.empty() ? "" : (home + "/.local/state")));
 
     const std::uint64_t kRo = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
     const std::uint64_t kRoExec = kRo | LANDLOCK_ACCESS_FS_EXECUTE;
@@ -279,14 +362,24 @@ SandboxReport applyAppSandbox(const std::string& appName,
         ;
 
     ensureDirExists(cacheDir);
+    ensureDirExists(cacheDir + "/lerp");
+    if (!configDir.empty()) {
+      ensureDirExists(configDir);
+      ensureDirExists(configDir + "/lerp");
+    }
+    if (!stateDir.empty()) {
+      ensureDirExists(stateDir);
+      ensureDirExists(stateDir + "/lerp");
+    }
+
+    for (const char* p : {"/usr", "/lib", "/lib64", "/bin", "/sbin"}) {
+      addPathRule(rulesetFd, p, kRoExec, attr.handled_access_fs, true);
+    }
 
     if (isCalc) {
       // Strict Calc: NO general $HOME read (~/.ssh, ~/Documents, etc. blocked with EACCES).
-      for (const char* p : {"/usr", "/lib", "/lib64", "/bin", "/sbin"}) {
-        addPathRule(rulesetFd, p, kRoExec, attr.handled_access_fs);
-      }
       for (const char* p : {"/etc", "/proc", "/sys", "/opt", "/var/cache"}) {
-        addPathRule(rulesetFd, p, kRo, attr.handled_access_fs);
+        addPathRule(rulesetFd, p, kRo, attr.handled_access_fs, true);
       }
       if (!home.empty()) {
         addPathRule(rulesetFd, home + "/.local", kRoExec, attr.handled_access_fs);
@@ -295,46 +388,112 @@ SandboxReport applyAppSandbox(const std::string& appName,
         addPathRule(rulesetFd, home + "/.fonts", kRo, attr.handled_access_fs);
       }
       if (!configDir.empty()) {
+        // Strict apps read derived $XDG_CACHE_HOME/lerp/theme.json (RO) and receive
+        // live RO D-Bus pushes — never expose ~/.config/lerp/config.json or dconf.
         for (const char* sub : {
                  "/fontconfig", "/qt6ct", "/QtProject.conf", "/gtk-3.0", "/gtk-4.0",
-                 "/dconf", "/kdeglobals", "/Trolltech.conf", "/lerp"}) {
+                 "/kdeglobals", "/Trolltech.conf"}) {
           addPathRule(rulesetFd, configDir + sub, kRo, attr.handled_access_fs);
         }
       }
       for (const std::string& p : extraReadPaths) {
         addPathRule(rulesetFd, p, kRo, attr.handled_access_fs);
       }
-    } else {
-      // ReadOnlyViewer / SysMon / FontManager: read-only anywhere on disk (to view any
-      // user document/image/media or read /proc + /sys), ZERO writes outside runtime/cache/dev.
-      addPathRule(rulesetFd, "/", kRo, attr.handled_access_fs);
-      for (const char* p : {"/usr", "/lib", "/lib64", "/bin", "/sbin"}) {
-        addPathRule(rulesetFd, p, kRoExec, attr.handled_access_fs);
+    } else if (strictFs) {
+      // ReadOnlyViewer / SysMon / FontManager: read-only anywhere on disk (except
+      // XDG_RUNTIME_DIR which is allowlisted explicitly below), ZERO writes outside
+      // per-app cache/prefs and /dev/tmp.
+      for (const char* p : {"/etc", "/proc", "/sys", "/opt", "/var", "/mnt", "/media"}) {
+        addPathRule(rulesetFd, p, kRo, attr.handled_access_fs, true);
       }
       if (!home.empty()) {
+        addPathRule(rulesetFd, home, kRo, attr.handled_access_fs);
         addPathRule(rulesetFd, home + "/.local/bin", kRoExec, attr.handled_access_fs);
         addPathRule(rulesetFd, home + "/.local/lib", kRoExec, attr.handled_access_fs);
+      }
+      for (const std::string& p : extraReadPaths) {
+        addPathRule(rulesetFd, p, kRo, attr.handled_access_fs);
+      }
+    } else {
+      // OfflineWorkspace (`edit`, `archive`, `chooser`) / `default-offline`:
+      // Full user workspace access under $HOME + removable media, while keeping
+      // daemon-owned Lerp config/cache/state dirs strictly RO (except per-app prefs/cache)
+      // and excluding $XDG_RUNTIME_DIR/lerp-admin (bus + 0600 capability token).
+      for (const char* p : {"/etc", "/proc", "/sys", "/opt", "/var/cache"}) {
+        addPathRule(rulesetFd, p, kRo, attr.handled_access_fs, true);
+      }
+      for (const char* p : {"/mnt", "/media", "/run/media"}) {
+        addPathRule(rulesetFd, p, kRwNoDevIoctl, attr.handled_access_fs);
+      }
+      std::vector<std::string> protectedDirs;
+      if (!configDir.empty()) protectedDirs.push_back(normalizePath(configDir + "/lerp"));
+      if (!cacheDir.empty()) protectedDirs.push_back(normalizePath(cacheDir + "/lerp"));
+      if (!stateDir.empty()) protectedDirs.push_back(normalizePath(stateDir + "/lerp"));
+      if (!home.empty()) {
+        protectedDirs.push_back(normalizePath(home + "/.local/bin"));
+        protectedDirs.push_back(normalizePath(home + "/.local/lib"));
+        grantRwWithProtectedSubtrees(rulesetFd, home, protectedDirs, kRo, kRwNoDevIoctl,
+                                     attr.handled_access_fs);
+        addPathRule(rulesetFd, home + "/.local/bin", kRoExec, attr.handled_access_fs);
+        addPathRule(rulesetFd, home + "/.local/lib", kRoExec, attr.handled_access_fs);
+      }
+      // Handle custom XDG_CONFIG_HOME / XDG_STATE_HOME outside $HOME identically.
+      if (!configDir.empty() && (home.empty() || !isPathWithin(configDir, home))) {
+        grantRwWithProtectedSubtrees(rulesetFd, configDir, protectedDirs, kRo, kRwNoDevIoctl,
+                                     attr.handled_access_fs);
+      }
+      if (!stateDir.empty() && (home.empty() || !isPathWithin(stateDir, home))) {
+        grantRwWithProtectedSubtrees(rulesetFd, stateDir, protectedDirs, kRo, kRwNoDevIoctl,
+                                     attr.handled_access_fs);
       }
     }
 
     // GPU/DRI/NVIDIA/shm devices require IOCTL_DEV + RW on /dev.
     addPathRule(rulesetFd, "/dev", kRw, attr.handled_access_fs);
     // Defense-in-depth: allowlist ONLY session display/audio/bus entries inside XDG_RUNTIME_DIR,
-    // explicitly excluding Lerp pool & worker sockets (lerpkit-pool, lerpd.sock, lerpd-workers).
+    // explicitly excluding Lerp pool, worker, and privileged settings admin sockets/tokens
+    // (lerpkit-pool, lerp-admin, lerpd.sock, lerpd-workers).
     if (!runtimeDir.empty()) {
       std::error_code ec;
       for (const auto& entry : std::filesystem::directory_iterator(runtimeDir, ec)) {
+        std::error_code symEc;
+        if (entry.is_symlink(symEc) || symEc) continue;
         const std::string name = entry.path().filename().string();
         if (name.rfind("wayland-", 0) == 0 || name == "bus" ||
             name.rfind("pipewire-", 0) == 0 || name == "pulse" ||
-            name == "dconf" || name.rfind("at-spi", 0) == 0) {
+            name.rfind("at-spi", 0) == 0) {
           addPathRule(rulesetFd, entry.path().string(), kRwNoDevIoctl, attr.handled_access_fs);
         }
       }
     }
     addPathRule(rulesetFd, "/tmp", kRwNoDevIoctl, attr.handled_access_fs);
     addPathRule(rulesetFd, "/var/tmp", kRwNoDevIoctl, attr.handled_access_fs);
-    addPathRule(rulesetFd, cacheDir, kRwNoDevIoctl, attr.handled_access_fs);
+
+    // Keep daemon-owned $XDG_CACHE_HOME/lerp/ (including theme.json) read-only for
+    // sandboxed apps while allowing GPU/font caches and per-app cache directories.
+    static constexpr const char* kShaderCacheSubdirs[] = {
+        "/fontconfig", "/mesa_shader_cache", "/mesa_shader_cache_db",
+        "/radv_builtin_shaders", "/nvidia", "/thumbnails"};
+    if (isCalc) {
+      addPathRule(rulesetFd, cacheDir + "/lerp", kRo, attr.handled_access_fs);
+      for (const char* sub : kShaderCacheSubdirs) {
+        ensureDirExists(cacheDir + sub);
+        addPathRule(rulesetFd, cacheDir + sub, kRwNoDevIoctl, attr.handled_access_fs);
+      }
+    } else if (strictFs || (!cacheDir.empty() && (home.empty() || !isPathWithin(cacheDir, home)))) {
+      for (const char* sub : kShaderCacheSubdirs) {
+        ensureDirExists(cacheDir + sub);
+      }
+      grantRwWithProtectedSubtrees(rulesetFd, cacheDir, {normalizePath(cacheDir + "/lerp")},
+                                   kRo, kRwNoDevIoctl, attr.handled_access_fs);
+    }
+    const bool safeName = isSafeAppName(appName);
+    if (!cacheDir.empty() && safeName) {
+      const std::string appCacheDir = cacheDir + "/lerp/apps/" + appName;
+      ensureDirExists(appCacheDir);
+      addPathRule(rulesetFd, appCacheDir, kRwNoDevIoctl, attr.handled_access_fs);
+    }
+
     addPathRule(rulesetFd, "/run/dbus", kRoUnix, attr.handled_access_fs);
     addPathRule(rulesetFd, "/run/systemd/journal", kRoUnix, attr.handled_access_fs);
     // Allow glibc pthread_setname_np() to write /proc/self/task/<tid>/comm for this process only.
@@ -353,6 +512,13 @@ SandboxReport applyAppSandbox(const std::string& appName,
       ensureDirExists(photosData);
       addPathRule(rulesetFd, photosData, kRwNoDevIoctl, attr.handled_access_fs);
     }
+    // Grant every sandboxed app Landlock RW strictly to its own per-app prefs directory
+    // ($XDG_CONFIG_HOME/lerp/apps/<appName>/), keeping desktop configs strictly read-only.
+    if (!configDir.empty() && safeName) {
+      const std::string appPrefsDir = configDir + "/lerp/apps/" + appName;
+      ensureDirExists(appPrefsDir);
+      addPathRule(rulesetFd, appPrefsDir, kRwNoDevIoctl, attr.handled_access_fs);
+    }
   }
 
   std::string err;
@@ -363,14 +529,15 @@ SandboxReport applyAppSandbox(const std::string& appName,
     rep.tsyncUsed = tsyncUsed;
     rep.detail = "landlock abi=" + std::to_string(abi) + (tsyncUsed ? " tsync=1" : " tsync=0");
   } else {
-    rep.applied = true;
+    rep.applied = false;
+    rep.landlockActive = false;
     rep.detail = err;
   }
   ::close(rulesetFd);
   return rep;
 #else
   ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-  rep.applied = true;
+  rep.applied = false;
   rep.detail = "no_new_privs only (non-Linux or missing landlock headers)";
   return rep;
 #endif
@@ -392,8 +559,8 @@ SandboxReport applyThumbWorkerSandbox(const std::string& sourcePath,
   rep.landlockAbi = abi > 0 ? abi : 0;
   if (abi < 1) {
     ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-    rep.applied = true;
-    rep.detail = "no_new_privs only";
+    rep.applied = false;
+    rep.detail = "no_new_privs only (Landlock unavailable)";
     return rep;
   }
 
@@ -406,7 +573,7 @@ SandboxReport applyThumbWorkerSandbox(const std::string& sourcePath,
   const int rulesetFd = sysLandlockCreateRuleset(&attr, sizeof(attr), 0);
   if (rulesetFd < 0) {
     ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-    rep.applied = true;
+    rep.applied = false;
     rep.detail = std::string("landlock_create_ruleset failed: ") + std::strerror(errno);
     return rep;
   }
@@ -416,10 +583,10 @@ SandboxReport applyThumbWorkerSandbox(const std::string& sourcePath,
   const std::uint64_t kRwNoExec = supFs & ~LANDLOCK_ACCESS_FS_EXECUTE;
 
   for (const char* p : {"/usr", "/lib", "/lib64"}) {
-    addPathRule(rulesetFd, p, kRoExec, attr.handled_access_fs);
+    addPathRule(rulesetFd, p, kRoExec, attr.handled_access_fs, true);
   }
   for (const char* p : {"/etc", "/proc", "/sys", "/var/cache/fontconfig"}) {
-    addPathRule(rulesetFd, p, kRo, attr.handled_access_fs);
+    addPathRule(rulesetFd, p, kRo, attr.handled_access_fs, true);
   }
   addPathRule(rulesetFd, "/dev/null", LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE, attr.handled_access_fs);
   addPathRule(rulesetFd, "/dev/urandom", LANDLOCK_ACCESS_FS_READ_FILE, attr.handled_access_fs);
@@ -451,14 +618,15 @@ SandboxReport applyThumbWorkerSandbox(const std::string& sourcePath,
     rep.tsyncUsed = tsyncUsed;
     rep.detail = "landlock abi=" + std::to_string(abi);
   } else {
-    rep.applied = true;
+    rep.applied = false;
+    rep.landlockActive = false;
     rep.detail = err;
   }
   ::close(rulesetFd);
   return rep;
 #else
   ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-  rep.applied = true;
+  rep.applied = false;
   return rep;
 #endif
 }

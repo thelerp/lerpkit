@@ -181,9 +181,9 @@ int main() {
           std::fprintf(stderr, "calc: cross-domain signal NOT blocked!\n");
           return false;
         }
-        if (rep.tsyncUsed && (sibReadErr.load() != EACCES || sibTcpErr.load() != EACCES)) {
-          std::fprintf(stderr, "calc: TSYNC sibling thread NOT restricted! read=%d tcp=%d\n",
-                       sibReadErr.load(), sibTcpErr.load());
+        if (!rep.tsyncUsed || sibReadErr.load() != EACCES || sibTcpErr.load() != EACCES) {
+          std::fprintf(stderr, "calc: TSYNC sibling thread NOT restricted! tsync=%d read=%d tcp=%d\n",
+                       rep.tsyncUsed ? 1 : 0, sibReadErr.load(), sibTcpErr.load());
           return false;
         }
         if (tryWriteCreate("/tmp/.lerp_calc_tmp_ok_" + std::to_string(::getpid())) != 0) {
@@ -263,16 +263,43 @@ int main() {
     ++failures;
   }
 
-  // 5. OfflineWorkspace (edit / archive / view / chooser: FS write allowed, TCP & signal denied)
-  if (!runIsolated("offline-workspace (edit: FS write allowed, TCP denied, signal denied)", [&]() {
-        const auto rep = lerpos::runtime::applyAppSandbox("edit");
-        if (!rep.landlockActive) return false;
-        if (tryWriteCreate(writeProbe) != 0) return false;
-        if (tryTcpConnect(tcpPort) != EACCES) return false;
-        if (tryKill(parentPid) != EPERM) return false;
-        return true;
-      })) {
-    ++failures;
+  // 5. OfflineWorkspace (edit / archive / chooser: user workspace write allowed,
+  //    Lerp config/cache/state RO-protected, TCP & signal denied)
+  {
+    const std::string wsDir = home + "/.lerp_sandbox_ws_" + std::to_string(parentPid);
+    const std::string wsFile = wsDir + "/doc.txt";
+    std::error_code wsEc;
+    std::filesystem::create_directories(wsDir, wsEc);
+    if (!runIsolated("offline-workspace (edit: workspace write allowed, config/cache/state/TCP/signal denied)", [&]() {
+          const auto rep = lerpos::runtime::applyAppSandbox("edit");
+          if (!rep.landlockActive) return false;
+          if (tryWriteCreate(wsFile) != 0) {
+            std::fprintf(stderr, "edit: workspace subdir write failed!\n");
+            return false;
+          }
+          if (tryWriteCreate(home + "/.config/lerp/.tst_edit_cfg_" + std::to_string(::getpid())) != EACCES) {
+            std::fprintf(stderr, "edit: ~/.config/lerp write NOT blocked!\n");
+            return false;
+          }
+          if (tryWriteCreate(home + "/.cache/lerp/.tst_edit_cache_" + std::to_string(::getpid())) != EACCES) {
+            std::fprintf(stderr, "edit: ~/.cache/lerp write NOT blocked!\n");
+            return false;
+          }
+          if (tryWriteCreate(home + "/.local/state/lerp/.tst_edit_state_" + std::to_string(::getpid())) != EACCES) {
+            std::fprintf(stderr, "edit: ~/.local/state/lerp write NOT blocked!\n");
+            return false;
+          }
+          if (tryWriteCreate(home + "/.config/lerp/apps/edit/.tst_prefs_" + std::to_string(::getpid())) != 0) {
+            std::fprintf(stderr, "edit: per-app prefs dir write failed!\n");
+            return false;
+          }
+          if (tryTcpConnect(tcpPort) != EACCES) return false;
+          if (tryKill(parentPid) != EPERM) return false;
+          return true;
+        })) {
+      ++failures;
+    }
+    std::filesystem::remove_all(wsDir, wsEc);
   }
 
   // 6. ThumbWorker (strict single-file read, other $HOME file denied, $HOME write denied, thumb cache write allowed, TCP denied)
@@ -300,6 +327,107 @@ int main() {
         return true;
       })) {
     ++failures;
+  }
+
+  // 7. Settings Admin Token & Theme Cache Isolation (Landlock ABI 1+ boundary across calc + edit)
+  {
+    const std::string rtDir = std::getenv("XDG_RUNTIME_DIR")
+                                  ? std::string(std::getenv("XDG_RUNTIME_DIR"))
+                                  : ("/run/user/" + std::to_string(::getuid()));
+    const std::string adminDir = rtDir + "/lerp-admin";
+    const std::string adminTokenProbe = adminDir + "/.tst_token_" + std::to_string(parentPid);
+    const std::string cacheLerpDir = home + "/.cache/lerp";
+    const std::string themeCacheFile = cacheLerpDir + "/theme.json";
+    const std::string themeWriteProbe = cacheLerpDir + "/.tst_theme_write_" + std::to_string(parentPid);
+    std::error_code ec;
+    std::filesystem::create_directories(adminDir, ec);
+    std::filesystem::create_directories(cacheLerpDir, ec);
+    bool createdTheme = false;
+    {
+      int fd = ::open(adminTokenProbe.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
+      if (fd >= 0) {
+        (void)::write(fd, "deadbeef\n", 9);
+        ::close(fd);
+      }
+      if (!std::filesystem::exists(themeCacheFile)) {
+        int tfd = ::open(themeCacheFile.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+        if (tfd >= 0) {
+          (void)::write(tfd, "{\"dark\":true}\n", 14);
+          ::close(tfd);
+          createdTheme = true;
+        }
+      }
+    }
+
+    if (!runIsolated("strict-calc (lerp-admin token EACCES, theme.json RO allowed, cache/lerp write EACCES)", [&]() {
+          const auto rep = lerpos::runtime::applyAppSandbox("calc");
+          if (!rep.landlockActive) return false;
+          if (tryRead(adminTokenProbe) != EACCES) {
+            std::fprintf(stderr, "calc: lerp-admin token read NOT blocked!\n");
+            return false;
+          }
+          if (tryRead(themeCacheFile) != 0) {
+            std::fprintf(stderr, "calc: theme.json RO read failed!\n");
+            return false;
+          }
+          if (tryWriteCreate(themeWriteProbe) != EACCES) {
+            std::fprintf(stderr, "calc: cache/lerp write NOT blocked!\n");
+            return false;
+          }
+          return true;
+        })) {
+      ++failures;
+    }
+
+    if (!runIsolated("offline-workspace (edit: lerp-admin token EACCES + custom XDG + symlink escape blocked)", [&]() {
+          const std::string customRoot = home + "/.lerp_sandbox_xdg_" + std::to_string(::getpid());
+          const std::string cCfg = customRoot + "/cfg";
+          const std::string cCache = customRoot + "/cache";
+          const std::string cState = customRoot + "/state";
+          std::error_code xec;
+          std::filesystem::create_directories(cCfg + "/lerp", xec);
+          std::filesystem::create_directories(cCache + "/lerp", xec);
+          std::filesystem::create_directories(cState + "/lerp", xec);
+          // Plant a symlink inside custom cache pointing at daemon-owned cache/lerp.
+          const std::string evilLink = cCache + "/evil_link";
+          ::symlink((cCache + "/lerp").c_str(), evilLink.c_str());
+
+          ::setenv("XDG_CONFIG_HOME", cCfg.c_str(), 1);
+          ::setenv("XDG_CACHE_HOME", cCache.c_str(), 1);
+          ::setenv("XDG_STATE_HOME", cState.c_str(), 1);
+
+          const auto rep = lerpos::runtime::applyAppSandbox("edit");
+          bool ok = rep.landlockActive;
+          if (ok && tryRead(adminTokenProbe) != EACCES) {
+            std::fprintf(stderr, "edit: lerp-admin token read NOT blocked!\n");
+            ok = false;
+          }
+          if (ok && tryWriteCreate(cCfg + "/lerp/config.json") != EACCES) {
+            std::fprintf(stderr, "edit: custom XDG_CONFIG_HOME/lerp write NOT blocked!\n");
+            ok = false;
+          }
+          if (ok && tryWriteCreate(evilLink + "/theme.json") != EACCES) {
+            std::fprintf(stderr, "edit: symlink escape into cache/lerp NOT blocked!\n");
+            ok = false;
+          }
+          if (ok && tryWriteCreate(cCfg + "/lerp/apps/edit/prefs.json") != 0) {
+            std::fprintf(stderr, "edit: custom per-app prefs write failed!\n");
+            ok = false;
+          }
+          return ok;
+        })) {
+      ++failures;
+    }
+    // Clean up custom XDG dirs created by child.
+    for (const auto& entry : std::filesystem::directory_iterator(home, ec)) {
+      if (entry.path().filename().string().rfind(".lerp_sandbox_xdg_", 0) == 0) {
+        std::filesystem::remove_all(entry.path(), ec);
+      }
+    }
+
+    ::unlink(adminTokenProbe.c_str());
+    ::unlink(themeWriteProbe.c_str());
+    if (createdTheme) ::unlink(themeCacheFile.c_str());
   }
 
   ::close(listenFd);

@@ -216,7 +216,12 @@ int main(int argc, char* argv[]) {
     for (int i = 3; i < argc; ++i) {
       if (argv[i] && argv[i][0] != '-') extraPaths.emplace_back(argv[i]);
     }
-    (void)lerpos::runtime::applyAppSandbox(appName.toStdString(), extraPaths);
+    const auto rep = lerpos::runtime::applyAppSandbox(appName.toStdString(), extraPaths);
+    if (!rep.applied && !rep.isUnrestrictedProfile()) {
+      std::fprintf(stderr, "lerpkit-worker: sandbox enforcement failed for '%s': %s\n",
+                   appName.constData(), rep.detail.c_str());
+      return 1;
+    }
     registerHostPortalAsync(appId, &app);
     std::vector<char*> appArgv;
     appArgv.push_back(argv[2]);
@@ -363,8 +368,7 @@ int main(int argc, char* argv[]) {
       const auto rep = lerpos::runtime::applyAppSandbox(appName.toStdString());
       std::fprintf(stderr, "lerpkit-worker: sandbox app=%s profile=%s (%s)\n",
                    appName.constData(), rep.profile.c_str(), rep.detail.c_str());
-      if (!rep.applied && rep.profile != "disabled" &&
-      rep.profile != "unrestricted-launcher" && rep.profile != "unrestricted-system-settings") {
+      if (!rep.applied && !rep.isUnrestrictedProfile()) {
         std::fprintf(stderr, "lerpkit-worker: failing closed because sandbox failed for %s\n",
                      appName.constData());
         client->write("ERR sandbox enforcement failed\n");
