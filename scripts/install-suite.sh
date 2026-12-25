@@ -10,16 +10,17 @@ echo "=== [1/2] Building & installing LerpKit SDK ==="
 PREFIX="$PREFIX" "$SDK_ROOT/install.sh"
 
 APPS=(
-  lerp-files
-  lerp-calculator
-  lerp-editor
-  lerp-viewer
+  files
+  calculator
+  editor
+  photos
+  archive
+  capture
+  settings
   lerp-documents
-  lerp-archive
   lerp-fonts
   lerp-media
   lerp-sysmon
-  lerp-settings
 )
 
 echo "=== [2/2] Building & installing standalone Lerp apps ==="
