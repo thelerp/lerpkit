@@ -1,6 +1,5 @@
 #include "lerp/kit/LiquidGlass.hpp"
 #include "lerp/kit/LerpKit.hpp"
-#include "LiquidGlassShaders.hpp"
 
 #include <QImage>
 #include <QPointer>
@@ -11,9 +10,6 @@
 #include <QSGMaterialShader>
 #include <QSGTexture>
 #include <QSGTextureProvider>
-#include <rhi/qshader.h>
-
-#include <QtQuick/private/qquickitem_p.h>
 
 #include <algorithm>
 #include <array>
@@ -51,12 +47,13 @@ std::mutex& backdropConnMutex() {
 
 void configureBackdropLayer(QQuickItem* source) {
   if (!source || !source->window()) return;
-  auto* layer = QQuickItemPrivate::get(source)->layer();
+  QObject* layer = source->property("layer").value<QObject*>();
+  if (!layer) return;
   if (!source->isTextureProvider()) {
-    if (!layer->enabled()) layer->setEnabled(true);
-    if (!layer->smooth()) layer->setSmooth(true);
+    if (!layer->property("enabled").toBool()) layer->setProperty("enabled", true);
+    if (!layer->property("smooth").toBool()) layer->setProperty("smooth", true);
   }
-  if (!layer->mipmap()) layer->setMipmap(true);
+  if (!layer->property("mipmap").toBool()) layer->setProperty("mipmap", true);
 }
 
 void refreshSubtreeGlassGroups(QQuickItem* root) {
@@ -87,7 +84,7 @@ void setLiquidGlassGroup(QQuickItem* container, bool enabled) {
     }
   }
   if (needConnect) {
-    QObject::connect(container, &QObject::destroyed, [container]() {
+    QObject::connect(container, &QObject::destroyed, container, [container]() {
       auto& r = glassRegistry();
       std::lock_guard<std::mutex> lk(r.mu);
       r.containers.erase(container);
@@ -347,14 +344,8 @@ public:
 class LiquidGlassShader final : public QSGMaterialShader {
 public:
   LiquidGlassShader() {
-    const QShader vert = QShader::fromSerialized(
-        QByteArray::fromRawData(reinterpret_cast<const char*>(detail::kLiquidGlassVertQsb),
-                                static_cast<qsizetype>(detail::kLiquidGlassVertQsbSize)));
-    const QShader frag = QShader::fromSerialized(
-        QByteArray::fromRawData(reinterpret_cast<const char*>(detail::kLiquidGlassFragQsb),
-                                static_cast<qsizetype>(detail::kLiquidGlassFragQsbSize)));
-    setShader(VertexStage, vert);
-    setShader(FragmentStage, frag);
+    setShaderFileName(VertexStage, QStringLiteral(":/lerpkit/shaders/liquid_glass.vert.qsb"));
+    setShaderFileName(FragmentStage, QStringLiteral(":/lerpkit/shaders/liquid_glass.frag.qsb"));
   }
 
   bool updateUniformData(RenderState& rstate, QSGMaterial* newMat, QSGMaterial* oldMat) override {
@@ -748,8 +739,9 @@ QSGNode* LiquidGlassSurface::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeDa
   }
 
   QSGTexture* liveTex = nullptr;
-  if (m_backdropSource && m_backdropSource->window() == window() && m_backdropSource->isTextureProvider()) {
-    if (auto* provider = m_backdropSource->textureProvider()) {
+  if (auto* src = m_backdropSource.data();
+      src && src->window() == window() && src->isTextureProvider()) {
+    if (auto* provider = src->textureProvider()) {
       {
         std::lock_guard<std::mutex> lk(backdropConnMutex());
         if (!m_backdropTexConn) {
