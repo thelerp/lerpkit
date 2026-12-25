@@ -163,7 +163,7 @@ ThumbnailPool& ThumbnailPool::instance() {
     s_pool = new ThumbnailPool();
     if (auto* app = QCoreApplication::instance()) {
       s_pool->setParent(app);
-      QObject::connect(app, &QObject::destroyed, []() { s_pool = nullptr; });
+      QObject::connect(app, &QObject::destroyed, app, []() { s_pool = nullptr; });
     }
   }
   return *s_pool;

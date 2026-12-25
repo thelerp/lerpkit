@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 
-namespace lerpos::runtime {
+namespace lerp::kit::runtime {
 
 struct SandboxReport {
   bool applied = false;
@@ -15,7 +15,8 @@ struct SandboxReport {
 
   [[nodiscard]] bool isUnrestrictedProfile() const noexcept {
     return profile == "disabled" || profile == "unrestricted-launcher" ||
-           profile == "unrestricted-system-settings";
+           profile == "unrestricted-system-settings" ||
+           profile == "unrestricted-capture";
   }
 };
 
@@ -32,4 +33,4 @@ SandboxReport applyThumbWorkerSandbox(const std::string& sourcePath,
                                       const std::string& canonicalSourcePath,
                                       const std::string& thumbCacheDir);
 
-} // namespace lerpos::runtime
+} // namespace lerp::kit::runtime

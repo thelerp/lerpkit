@@ -24,6 +24,10 @@
 #include <QUrl>
 
 #ifdef LERP_THUMB_HAS_FFMPEG
+#include <cmath>
+#if defined(__GLIBCXX__) && !defined(_GLIBCXX_MATH_H)
+#define _GLIBCXX_MATH_H 1
+#endif
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -413,7 +417,7 @@ int main(int argc, char* argv[]) {
   QDir().mkpath(thumbCacheDir + QStringLiteral("/normal"));
 
   // Lock down the process with Landlock BEFORE touching untrusted image/video/PDF codecs.
-  lerpos::runtime::applyThumbWorkerSandbox(
+  lerp::kit::runtime::applyThumbWorkerSandbox(
       sourcePath.toStdString(), canonical.toStdString(), thumbCacheDir.toStdString());
 
   const QString ext = info.suffix().toLower();

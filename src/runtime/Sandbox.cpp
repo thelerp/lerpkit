@@ -18,7 +18,7 @@
 #include <linux/landlock.h>
 #endif
 
-namespace lerpos::runtime {
+namespace lerp::kit::runtime {
 
 namespace {
 
@@ -277,6 +277,11 @@ SandboxReport applyAppSandbox(const std::string& appName,
   if (appName == "settings") {
     rep.profile = "unrestricted-system-settings";
     rep.detail = "system control panel (D-Bus/pkexec); wallpaper thumbnails isolated in lerp-thumb-worker";
+    return rep;
+  }
+  if (appName == "capture") {
+    rep.profile = "unrestricted-capture";
+    rep.detail = "screen capture/recorder (grim/gsr/wf-recorder + user media writes)";
     return rep;
   }
 
@@ -631,4 +636,4 @@ SandboxReport applyThumbWorkerSandbox(const std::string& sourcePath,
 #endif
 }
 
-} // namespace lerpos::runtime
+} // namespace lerp::kit::runtime

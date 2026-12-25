@@ -17,7 +17,7 @@ class QSGContext;
 class QSGRenderContext;
 QT_END_NAMESPACE
 
-namespace lerpos::runtime {
+namespace lerp::kit::runtime {
 
 // Single-threaded, single-QRhi (and single-QSGRenderContext) Qt Quick render loop.
 // All hosted QQuickWindows share one GPU context, texture atlas, glyph cache, and
@@ -99,6 +99,5 @@ private:
 };
 
 SharedRhiRenderLoop* installSharedRenderLoop(bool shareRenderContext = true);
-void scheduleMemoryTrim(int delayMs = 2500);
 
-} // namespace lerpos::runtime
+} // namespace lerp::kit::runtime

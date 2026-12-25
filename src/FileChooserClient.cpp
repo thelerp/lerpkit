@@ -141,7 +141,7 @@ QString expectedPortalRequestPath(const QDBusConnection& bus, const QString& tok
   return QStringLiteral("/org/freedesktop/portal/desktop/request/%1/%2").arg(sender, token);
 }
 
-void launchDirectLerpChooserFallback(Window* win, FileChooserSpec spec) {
+void launchDirectChooserFallback(Window* win, FileChooserSpec spec) {
   const QString bin = QDir::homePath() + QStringLiteral("/.local/bin/lerp-chooser");
   if (!QFileInfo::exists(bin)) {
     if (spec.onCancel) spec.onCancel();
@@ -258,7 +258,7 @@ private:
     QDBusConnection bus = QDBusConnection::sessionBus();
     if (!bus.isConnected()) {
       m_finished = true;
-      launchDirectLerpChooserFallback(m_win, std::move(m_spec));
+      launchDirectChooserFallback(m_win, std::move(m_spec));
       deleteLater();
       return;
     }
@@ -343,7 +343,7 @@ private:
       if (reply.type() != QDBusMessage::ReplyMessage) {
         m_finished = true;
         unsubscribe();
-        launchDirectLerpChooserFallback(m_win, std::move(m_spec));
+        launchDirectChooserFallback(m_win, std::move(m_spec));
         deleteLater();
         return;
       }

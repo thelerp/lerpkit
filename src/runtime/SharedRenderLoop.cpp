@@ -1,4 +1,5 @@
 #include "SharedRenderLoop.hpp"
+#include "SharedRenderLoopApi.hpp"
 
 #include <QtCore/qcoreapplication.h>
 #include <QtCore/qpointer.h>
@@ -27,14 +28,14 @@
 #include <utility>
 #include <vector>
 
-namespace lerpos::runtime {
+namespace lerp::kit::runtime {
 
 namespace {
 
 QPointer<SharedRhiRenderLoop> g_activeSharedRenderLoop; // NOLINT
 
 bool memStatsEnabled() {
-  static const bool enabled = qEnvironmentVariableIntValue("LERPD_MEM_STATS") == 1;
+  static const bool enabled = qEnvironmentVariableIntValue("LERPKIT_MEM_STATS") == 1;
   return enabled;
 }
 
@@ -762,6 +763,15 @@ SharedRhiRenderLoop* installSharedRenderLoop(bool shareRenderContext) {
   return loop;
 }
 
+void installSharedRenderLoopShim(bool shareRenderContext, bool prewarm) {
+  if (!g_activeSharedRenderLoop) {
+    (void)installSharedRenderLoop(shareRenderContext);
+  }
+  if (prewarm && g_activeSharedRenderLoop) {
+    g_activeSharedRenderLoop->prewarmRhi();
+  }
+}
+
 void scheduleMemoryTrim(int delayMs) {
   QObject* owner = QCoreApplication::instance();
   if (!owner) return;
@@ -781,4 +791,4 @@ void scheduleMemoryTrim(int delayMs) {
   trimTimer->start(delayMs);
 }
 
-} // namespace lerpos::runtime
+} // namespace lerp::kit::runtime

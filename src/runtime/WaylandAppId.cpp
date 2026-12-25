@@ -1,18 +1,22 @@
 #include "WaylandAppId.hpp"
+#include "LayerShell.hpp"
 
 #include <QEvent>
 #include <QGuiApplication>
 #include <QObject>
 #include <QWindow>
 
-#if defined(LERP_HAS_QT_WAYLAND_PRIVATE)
-#include <QtWaylandClient/private/qwaylanddisplay_p.h>
-#include <QtWaylandClient/private/qwaylandshellsurface_p.h>
-#include <QtWaylandClient/private/qwaylandwindow_p.h>
+#if defined(LERP_HAS_BLUR_PROTOCOL) || defined(LERP_HAS_QT_WAYLAND_PRIVATE)
+#include <cmath>
+#if defined(__GLIBCXX__) && !defined(_GLIBCXX_MATH_H)
+#define _GLIBCXX_MATH_H 1
+using std::round;
+#endif
+#include <QtGui/qguiapplication_platform.h>
 #include <wayland-client.h>
 #endif
 
-namespace lerpos::runtime {
+namespace lerp::kit::runtime {
 
 namespace {
 
@@ -50,18 +54,7 @@ private:
 
 void applyWaylandAppIdNow(QWindow* window, const QString& appId) {
   if (!window || appId.isEmpty()) return;
-#if defined(LERP_HAS_QT_WAYLAND_PRIVATE)
-  if (auto* handle = window->handle()) {
-    if (auto* ww = dynamic_cast<QtWaylandClient::QWaylandWindow*>(handle)) {
-      if (auto* ss = ww->shellSurface()) {
-        ss->setAppId(appId);
-      }
-    }
-  }
-#else
-  Q_UNUSED(window);
-  Q_UNUSED(appId);
-#endif
+  applyWaylandShellAppId(window, appId);
 }
 
 void bindWaylandAppId(QWindow* window, const QString& appId) {
@@ -72,27 +65,23 @@ void bindWaylandAppId(QWindow* window, const QString& appId) {
 
 void applyWaylandOpaqueRegion(QWindow* window, bool opaque) {
   if (!window) return;
-#if defined(LERP_HAS_QT_WAYLAND_PRIVATE)
-  if (auto* handle = window->handle()) {
-    if (auto* ww = dynamic_cast<QtWaylandClient::QWaylandWindow*>(handle)) {
-      auto* surf = ww->wlSurface();
-      auto* disp = ww->display();
-      auto* comp = (disp && disp->compositor()) ? disp->compositor()->object() : nullptr;
-      if (!surf || !comp) return;
-      if (opaque && window->width() > 0 && window->height() > 0) {
-        if (wl_region* reg = wl_compositor_create_region(comp)) {
-          wl_region_add(reg, 0, 0, window->width(), window->height());
-          wl_surface_set_opaque_region(surf, reg);
-          wl_region_destroy(reg);
-        }
-      } else {
-        wl_surface_set_opaque_region(surf, nullptr);
-      }
+#if defined(LERP_HAS_BLUR_PROTOCOL) || defined(LERP_HAS_QT_WAYLAND_PRIVATE)
+  ::wl_surface* surf = waylandSurfaceForWindow(window);
+  auto* appIface = qGuiApp ? qGuiApp->nativeInterface<QNativeInterface::QWaylandApplication>() : nullptr;
+  ::wl_compositor* comp = appIface ? appIface->compositor() : nullptr;
+  if (!surf || !comp) return;
+  if (opaque && window->width() > 0 && window->height() > 0) {
+    if (wl_region* reg = wl_compositor_create_region(comp)) {
+      wl_region_add(reg, 0, 0, window->width(), window->height());
+      wl_surface_set_opaque_region(surf, reg);
+      wl_region_destroy(reg);
     }
+  } else {
+    wl_surface_set_opaque_region(surf, nullptr);
   }
 #else
   Q_UNUSED(opaque);
 #endif
 }
 
-} // namespace lerpos::runtime
+} // namespace lerp::kit::runtime

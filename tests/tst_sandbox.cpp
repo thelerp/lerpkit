@@ -117,13 +117,13 @@ int main() {
     int fd = ::open(secretFile.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
     if (fd >= 0) {
       const char* s = "TOP_SECRET\n";
-      (void)::write(fd, s, std::strlen(s));
+      if (::write(fd, s, std::strlen(s)) < 0) return 1;
       ::close(fd);
     }
     fd = ::open(allowedImg.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
     if (fd >= 0) {
       const char* s = "PNG_DATA\n";
-      (void)::write(fd, s, std::strlen(s));
+      if (::write(fd, s, std::strlen(s)) < 0) return 1;
       ::close(fd);
     }
   }
@@ -157,7 +157,7 @@ int main() {
           if (std::filesystem::exists(p2, ec)) lerpdProbe = p2;
         }
 
-        const auto rep = lerpos::runtime::applyAppSandbox("calc", {"/tmp"});
+        const auto rep = lerp::kit::runtime::applyAppSandbox("calc", {"/tmp"});
         goTest.store(true);
         sibling.join();
 
@@ -210,7 +210,7 @@ int main() {
 
   // 2. ReadOnlyViewer (docs / media)
   if (!runIsolated("readonly-viewer (docs: read allowed, $HOME write denied, TCP denied, signal denied)", [&]() {
-        const auto rep = lerpos::runtime::applyAppSandbox("docs");
+        const auto rep = lerp::kit::runtime::applyAppSandbox("docs");
         if (!rep.landlockActive) return false;
         if (tryRead(secretFile) != 0) {
           std::fprintf(stderr, "docs: legitimate read failed!\n");
@@ -235,7 +235,7 @@ int main() {
 
   // 3. ReadOnlySysMon (can signal processes, CANNOT write $HOME or open TCP)
   if (!runIsolated("readonly-sysmon ($HOME write denied, TCP denied, kill(parent,0) allowed)", [&]() {
-        const auto rep = lerpos::runtime::applyAppSandbox("sysmon");
+        const auto rep = lerp::kit::runtime::applyAppSandbox("sysmon");
         if (!rep.landlockActive) return false;
         if (tryWriteCreate(writeProbe) != EACCES) return false;
         if (tryTcpConnect(tcpPort) != EACCES) return false;
@@ -250,7 +250,7 @@ int main() {
 
   // 4. FontManager (write allowed ONLY in ~/.local/share/fonts, denied in $HOME, TCP denied)
   if (!runIsolated("font-manager ($HOME write denied, ~/.local/share/fonts write allowed, TCP denied)", [&]() {
-        const auto rep = lerpos::runtime::applyAppSandbox("fonts");
+        const auto rep = lerp::kit::runtime::applyAppSandbox("fonts");
         if (!rep.landlockActive) return false;
         if (tryWriteCreate(writeProbe) != EACCES) return false;
         if (tryTcpConnect(tcpPort) != EACCES) return false;
@@ -271,7 +271,7 @@ int main() {
     std::error_code wsEc;
     std::filesystem::create_directories(wsDir, wsEc);
     if (!runIsolated("offline-workspace (edit: workspace write allowed, config/cache/state/TCP/signal denied)", [&]() {
-          const auto rep = lerpos::runtime::applyAppSandbox("edit");
+          const auto rep = lerp::kit::runtime::applyAppSandbox("edit");
           if (!rep.landlockActive) return false;
           if (tryWriteCreate(wsFile) != 0) {
             std::fprintf(stderr, "edit: workspace subdir write failed!\n");
@@ -304,7 +304,7 @@ int main() {
 
   // 6. ThumbWorker (strict single-file read, other $HOME file denied, $HOME write denied, thumb cache write allowed, TCP denied)
   if (!runIsolated("thumb-worker (ONLY single target file readable, secret file denied, thumb cache writable, TCP denied)", [&]() {
-        const auto rep = lerpos::runtime::applyThumbWorkerSandbox(allowedImg, allowedImg, thumbDir);
+        const auto rep = lerp::kit::runtime::applyThumbWorkerSandbox(allowedImg, allowedImg, thumbDir);
         if (!rep.landlockActive) return false;
         if (tryRead(allowedImg) != 0) {
           std::fprintf(stderr, "thumb-worker: allowed image read failed!\n");
@@ -346,13 +346,13 @@ int main() {
     {
       int fd = ::open(adminTokenProbe.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
       if (fd >= 0) {
-        (void)::write(fd, "deadbeef\n", 9);
+        if (::write(fd, "deadbeef\n", 9) < 0) return 1;
         ::close(fd);
       }
       if (!std::filesystem::exists(themeCacheFile)) {
         int tfd = ::open(themeCacheFile.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
         if (tfd >= 0) {
-          (void)::write(tfd, "{\"dark\":true}\n", 14);
+          if (::write(tfd, "{\"dark\":true}\n", 14) < 0) return 1;
           ::close(tfd);
           createdTheme = true;
         }
@@ -360,7 +360,7 @@ int main() {
     }
 
     if (!runIsolated("strict-calc (lerp-admin token EACCES, theme.json RO allowed, cache/lerp write EACCES)", [&]() {
-          const auto rep = lerpos::runtime::applyAppSandbox("calc");
+          const auto rep = lerp::kit::runtime::applyAppSandbox("calc");
           if (!rep.landlockActive) return false;
           if (tryRead(adminTokenProbe) != EACCES) {
             std::fprintf(stderr, "calc: lerp-admin token read NOT blocked!\n");
@@ -390,13 +390,13 @@ int main() {
           std::filesystem::create_directories(cState + "/lerp", xec);
           // Plant a symlink inside custom cache pointing at daemon-owned cache/lerp.
           const std::string evilLink = cCache + "/evil_link";
-          ::symlink((cCache + "/lerp").c_str(), evilLink.c_str());
+          if (::symlink((cCache + "/lerp").c_str(), evilLink.c_str()) != 0) return false;
 
           ::setenv("XDG_CONFIG_HOME", cCfg.c_str(), 1);
           ::setenv("XDG_CACHE_HOME", cCache.c_str(), 1);
           ::setenv("XDG_STATE_HOME", cState.c_str(), 1);
 
-          const auto rep = lerpos::runtime::applyAppSandbox("edit");
+          const auto rep = lerp::kit::runtime::applyAppSandbox("edit");
           bool ok = rep.landlockActive;
           if (ok && tryRead(adminTokenProbe) != EACCES) {
             std::fprintf(stderr, "edit: lerp-admin token read NOT blocked!\n");
