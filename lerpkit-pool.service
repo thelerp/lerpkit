@@ -1,7 +1,8 @@
 [Unit]
 Description=LerpKit C++23 App Standby Pool
-PartOf=graphical-session.target
-After=graphical-session.target
+PartOf=lerp-session.target
+After=lerp-settingsd.service graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
 StartLimitIntervalSec=0
 
 [Service]
@@ -20,6 +21,8 @@ OOMScoreAdjust=-300
 Slice=session.slice
 Environment=QSG_ATLAS_WIDTH=1024
 Environment=QSG_ATLAS_HEIGHT=1024
+# SECURITY NOTE: Do NOT add NoNewPrivileges=yes here; unrestricted admin apps
+# spawned from the pool (e.g. settings) authenticate to lerp-settingsd via NoNewPrivs == 0.
 
 [Install]
-WantedBy=graphical-session.target
+WantedBy=lerp-session.target

@@ -7,8 +7,10 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/prctl.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/timerfd.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -27,9 +29,6 @@
 #include <vector>
 
 namespace {
-
-volatile sig_atomic_t g_stop = 0;
-void onSignal(int) { g_stop = 1; }
 
 struct Worker {
   pid_t pid = -1;
@@ -130,7 +129,8 @@ bool hasTrustedPlugin(const std::string& appName) {
   return fs::exists(fs::path("/usr/lib/lerpkit") / filename, ec);
 }
 
-Worker spawnStandby(const std::string& workerBin, const std::string& workerDir, int seq) {
+Worker spawnStandby(const std::string& workerBin, const std::string& workerDir, int seq,
+                    const sigset_t& childSigMask) {
   Worker w;
   w.sockPath = workerDir + "/w-" + std::to_string(::getpid()) + "-" + std::to_string(seq) + ".sock";
   ::unlink(w.sockPath.c_str());
@@ -139,6 +139,10 @@ Worker spawnStandby(const std::string& workerBin, const std::string& workerDir, 
   const pid_t parentPid = ::getpid();
   const pid_t pid = ::fork();
   if (pid == 0) {
+    // Restore original signal mask and SIGPIPE disposition so the standby worker
+    // never inherits SIGINT/SIGTERM/SIGCHLD blocked (which would break PDEATHSIG).
+    ::sigprocmask(SIG_SETMASK, &childSigMask, nullptr);
+    ::signal(SIGPIPE, SIG_DFL);
     ::prctl(PR_SET_PDEATHSIG, SIGTERM);
     if (::getppid() != parentPid) ::_exit(1);
     const int oomFd = ::open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
@@ -161,9 +165,35 @@ Worker spawnStandby(const std::string& workerBin, const std::string& workerDir, 
 } // namespace
 
 int main(int argc, char* argv[]) {
-  ::signal(SIGINT, onSignal);
-  ::signal(SIGTERM, onSignal);
   ::signal(SIGPIPE, SIG_IGN);
+
+  // Event-driven signal handling via signalfd (SIGCHLD, SIGINT, SIGTERM) so the
+  // supervisor wakes immediately on worker exit/shutdown with 0 idle polling wakeups.
+  sigset_t sigMask;
+  sigset_t origSigMask;
+  sigemptyset(&sigMask);
+  sigaddset(&sigMask, SIGINT);
+  sigaddset(&sigMask, SIGTERM);
+  sigaddset(&sigMask, SIGCHLD);
+  if (::sigprocmask(SIG_BLOCK, &sigMask, &origSigMask) != 0) {
+    std::perror("lerpkit-pool: sigprocmask");
+    return 1;
+  }
+  const int sigFd = ::signalfd(-1, &sigMask, SFD_NONBLOCK | SFD_CLOEXEC);
+  if (sigFd < 0) {
+    std::perror("lerpkit-pool: signalfd");
+    return 1;
+  }
+  const int tmrFd = ::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+  auto armTimerMs = [tmrFd](long ms) {
+    if (tmrFd < 0) return;
+    itimerspec its{};
+    if (ms > 0) {
+      its.it_value.tv_sec = ms / 1000;
+      its.it_value.tv_nsec = (ms % 1000) * 1000000L;
+    }
+    ::timerfd_settime(tmrFd, 0, &its, nullptr);
+  };
 
   const std::string poolDir = runtimeDir() + "/lerpkit-pool";
   const std::string workerDir = poolDir + "/workers";
@@ -208,12 +238,13 @@ int main(int argc, char* argv[]) {
   auto lastWatchdog = std::chrono::steady_clock::now();
   int failStreak = 0;
 
-  if (Worker initW = spawnStandby(workerBin, workerDir, workerSeq++); initW.pid > 0) {
+  if (Worker initW = spawnStandby(workerBin, workerDir, workerSeq++, origSigMask); initW.pid > 0) {
     standbys.push_back(std::move(initW));
   }
   std::fprintf(stderr, "lerpkit-pool: listening on %s (worker=%s)\n", mainSock.c_str(), workerBin.c_str());
 
-  while (!g_stop) {
+  bool stop = false;
+  while (!stop) {
     int status = 0;
     pid_t dead = -1;
     while ((dead = ::waitpid(-1, &status, WNOHANG)) > 0) {
@@ -238,20 +269,26 @@ int main(int argc, char* argv[]) {
     }
 
     const auto now = std::chrono::steady_clock::now();
+    bool anyUnready = false;
     for (auto& w : standbys) {
-      if (!w.ready && isSocketLive(w.sockPath)) {
-        w.ready = true;
-        failStreak = 0;
-        if (!notifiedReady) {
-          notifiedReady = true;
-          sdNotify("READY=1");
+      if (!w.ready) {
+        if (isSocketLive(w.sockPath)) {
+          w.ready = true;
+          failStreak = 0;
+          if (!notifiedReady) {
+            notifiedReady = true;
+            sdNotify("READY=1");
+          }
+        } else {
+          anyUnready = true;
         }
       }
     }
     if (standbys.empty() && now >= nextReplenish) {
-      Worker w = spawnStandby(workerBin, workerDir, workerSeq++);
+      Worker w = spawnStandby(workerBin, workerDir, workerSeq++, origSigMask);
       if (w.pid > 0) {
         standbys.push_back(std::move(w));
+        anyUnready = true;
       } else {
         ++failStreak;
         nextReplenish = now + std::chrono::milliseconds(std::min(5000, 500 * failStreak));
@@ -262,9 +299,42 @@ int main(int argc, char* argv[]) {
       sdNotify("WATCHDOG=1");
     }
 
-    pollfd pfd{srv, POLLIN, 0};
-    const int pr = ::poll(&pfd, 1, 50);
-    if (pr <= 0 || !(pfd.revents & POLLIN)) continue;
+    // Compute next timerfd deadline for standby readiness, replenishment, or watchdog.
+    long nextWakeMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          (lastWatchdog + std::chrono::seconds(5)) - now)
+                          .count();
+    nextWakeMs = std::clamp(nextWakeMs, 100L, 5000L);
+    if (anyUnready) {
+      nextWakeMs = std::min(nextWakeMs, 25L);
+    } else if (standbys.empty() && nextReplenish > now) {
+      const long repMs =
+          std::chrono::duration_cast<std::chrono::milliseconds>(nextReplenish - now).count();
+      nextWakeMs = std::min(nextWakeMs, std::max(25L, repMs));
+    }
+    armTimerMs(nextWakeMs);
+
+    pollfd pfds[3] = {
+        {srv, POLLIN, 0},
+        {sigFd, POLLIN, 0},
+        {tmrFd, POLLIN, 0},
+    };
+    const int pollTimeout = (tmrFd >= 0) ? -1 : static_cast<int>(nextWakeMs);
+    const int pr = ::poll(pfds, 3, pollTimeout);
+    if (pr <= 0) continue;
+
+    if (sigFd >= 0 && (pfds[1].revents & POLLIN)) {
+      signalfd_siginfo info{};
+      while (::read(sigFd, &info, sizeof(info)) == sizeof(info)) {
+        if (info.ssi_signo == SIGINT || info.ssi_signo == SIGTERM) {
+          stop = true;
+        }
+      }
+    }
+    if (tmrFd >= 0 && (pfds[2].revents & POLLIN)) {
+      std::uint64_t exp = 0;
+      (void)::read(tmrFd, &exp, sizeof(exp));
+    }
+    if (stop || !(pfds[0].revents & POLLIN)) continue;
 
     const int cfd = ::accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
     if (cfd < 0) continue;
@@ -291,7 +361,7 @@ int main(int argc, char* argv[]) {
       const char ok[] = "OK\n";
       sendAll(cfd, ok, sizeof(ok) - 1);
       ::close(cfd);
-      g_stop = 1;
+      stop = true;
       break;
     }
 
@@ -351,7 +421,7 @@ int main(int argc, char* argv[]) {
       }
     }
     if (claimed.pid <= 0) {
-      claimed = spawnStandby(workerBin, workerDir, workerSeq++);
+      claimed = spawnStandby(workerBin, workerDir, workerSeq++, origSigMask);
       if (claimed.pid > 0) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1200);
         while (std::chrono::steady_clock::now() < deadline) {
@@ -396,6 +466,8 @@ int main(int argc, char* argv[]) {
     ::unlink(w.sockPath.c_str());
   }
   ::close(srv);
+  if (sigFd >= 0) ::close(sigFd);
+  if (tmrFd >= 0) ::close(tmrFd);
   ::unlink(mainSock.c_str());
   return 0;
 }
