@@ -44,7 +44,14 @@ Window::Window(const WindowConfig& cfg)
   setTitle(cfg.title);
   resize(cfg.width, cfg.height);
   setMinimumSize(QSize(cfg.minWidth, cfg.minHeight));
-  setColor(Qt::transparent);
+  const QColor initBg = resolveColor(m_frameBgRole);
+  const bool initOpaque = !cfg.layerShell.enabled && initBg.alpha() == 255;
+  if (initOpaque) {
+    QSurfaceFormat fmt = format();
+    fmt.setAlphaBufferSize(0);
+    setFormat(fmt);
+  }
+  setColor(initOpaque ? initBg : Qt::transparent);
   if (cfg.frameless) {
     setFlags(Qt::Window | Qt::FramelessWindowHint);
   }
@@ -218,9 +225,16 @@ FlexItem* Window::createWindowControls() {
 
 void Window::syncChromeTheme() {
   auto* bg = asCRect(m_frameBg);
+  const QColor bgCol = resolveColor(m_frameBgRole);
+  const bool opaqueWin = !m_layerShell.enabled && bgCol.alpha() == 255;
+  // Report opaque window clear color + explicit wl_surface opaque region so
+  // hyprlerp skips Dual Kawase blur underneath opaque app bodies and occludes behind them.
+  setColor(opaqueWin ? bgCol : Qt::transparent);
+  lerpos::runtime::applyWaylandOpaqueRegion(this, opaqueWin);
   // Let the Wayland compositor (hyprlerp) own window corner rounding & single 1px border cleanly.
+  bg->setVisible(!opaqueWin);
   bg->setRadius(0.0);
-  bg->setColor(resolveColor(m_frameBgRole));
+  bg->setColor(bgCol);
   bg->setBorderWidth(0.0);
 }
 

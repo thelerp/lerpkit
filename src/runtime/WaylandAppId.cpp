@@ -6,8 +6,10 @@
 #include <QWindow>
 
 #if defined(LERP_HAS_QT_WAYLAND_PRIVATE)
+#include <QtWaylandClient/private/qwaylanddisplay_p.h>
 #include <QtWaylandClient/private/qwaylandshellsurface_p.h>
 #include <QtWaylandClient/private/qwaylandwindow_p.h>
+#include <wayland-client.h>
 #endif
 
 namespace lerpos::runtime {
@@ -66,6 +68,31 @@ void bindWaylandAppId(QWindow* window, const QString& appId) {
   if (!window || appId.isEmpty()) return;
   new WaylandAppIdFilter(window, appId);
   applyWaylandAppIdNow(window, appId);
+}
+
+void applyWaylandOpaqueRegion(QWindow* window, bool opaque) {
+  if (!window) return;
+#if defined(LERP_HAS_QT_WAYLAND_PRIVATE)
+  if (auto* handle = window->handle()) {
+    if (auto* ww = dynamic_cast<QtWaylandClient::QWaylandWindow*>(handle)) {
+      auto* surf = ww->wlSurface();
+      auto* disp = ww->display();
+      auto* comp = (disp && disp->compositor()) ? disp->compositor()->object() : nullptr;
+      if (!surf || !comp) return;
+      if (opaque && window->width() > 0 && window->height() > 0) {
+        if (wl_region* reg = wl_compositor_create_region(comp)) {
+          wl_region_add(reg, 0, 0, window->width(), window->height());
+          wl_surface_set_opaque_region(surf, reg);
+          wl_region_destroy(reg);
+        }
+      } else {
+        wl_surface_set_opaque_region(surf, nullptr);
+      }
+    }
+  }
+#else
+  Q_UNUSED(opaque);
+#endif
 }
 
 } // namespace lerpos::runtime

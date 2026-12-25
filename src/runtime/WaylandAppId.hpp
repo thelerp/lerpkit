@@ -16,4 +16,7 @@ void bindWaylandAppId(QWindow* window, const QString& appId);
 // Applies `appId` immediately if `window` already has a Wayland shell surface.
 void applyWaylandAppIdNow(QWindow* window, const QString& appId);
 
+// Sets or clears the Wayland wl_surface opaque region to match `window` size.
+void applyWaylandOpaqueRegion(QWindow* window, bool opaque);
+
 } // namespace lerpos::runtime
