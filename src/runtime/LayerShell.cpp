@@ -18,6 +18,7 @@
 #include "qwayland-wlr-layer-shell-unstable-v1.h"
 
 #include <algorithm>
+#include <any>
 
 namespace lerpos::runtime {
 
@@ -170,6 +171,14 @@ public:
   }
 
   bool isExposed() const override { return m_configured; }
+
+  void attachPopup(QtWaylandClient::QWaylandShellSurface* popup) override {
+    if (!popup) return;
+    const std::any anyRole = popup->surfaceRole();
+    if (const auto* xdgPopup = std::any_cast<::xdg_popup*>(&anyRole); xdgPopup && *xdgPopup) {
+      get_popup(*xdgPopup);
+    }
+  }
 
   void applyConfigure() override {
     if (window() && m_size.isValid()) {
