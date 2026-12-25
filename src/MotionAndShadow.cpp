@@ -450,15 +450,33 @@ void animateColor(QObject* owner, const char* tag, const QColor& from, const QCo
     if (onStep) onStep(to);
     return;
   }
+  // Interpolate in premultiplied-alpha space so fading between Qt::transparent (0,0,0,0)
+  // and light/colored surfaces never flashes dark gray/black at intermediate frames.
+  const qreal a0 = from.alphaF();
+  const qreal a1 = to.alphaF();
+  const qreal r0 = (a0 > 0.0) ? (from.redF() * a0) : 0.0;
+  const qreal g0 = (a0 > 0.0) ? (from.greenF() * a0) : 0.0;
+  const qreal b0 = (a0 > 0.0) ? (from.blueF() * a0) : 0.0;
+  const qreal r1 = (a1 > 0.0) ? (to.redF() * a1) : 0.0;
+  const qreal g1 = (a1 > 0.0) ? (to.greenF() * a1) : 0.0;
+  const qreal b1 = (a1 > 0.0) ? (to.blueF() * a1) : 0.0;
+
   animateScalar(owner, tag, 0.0, 1.0, durationMs, QEasingCurve::OutCubic,
-                [from, to, onStep = std::move(onStep)](qreal t) {
+                [a0, a1, r0, g0, b0, r1, g1, b1, from, to, onStep = std::move(onStep)](qreal t) {
+                  if (!onStep) return;
                   const qreal k = std::clamp<qreal>(t, 0.0, 1.0);
-                  const QColor c(
-                      std::clamp(static_cast<int>(std::lround(from.red() + (to.red() - from.red()) * k)), 0, 255),
-                      std::clamp(static_cast<int>(std::lround(from.green() + (to.green() - from.green()) * k)), 0, 255),
-                      std::clamp(static_cast<int>(std::lround(from.blue() + (to.blue() - from.blue()) * k)), 0, 255),
-                      std::clamp(static_cast<int>(std::lround(from.alpha() + (to.alpha() - from.alpha()) * k)), 0, 255));
-                  if (onStep) onStep(c);
+                  if (k <= 0.0) { onStep(from); return; }
+                  if (k >= 1.0) { onStep(to); return; }
+                  const qreal a = a0 + (a1 - a0) * k;
+                  if (a <= 1e-4) {
+                    onStep(QColor(0, 0, 0, 0));
+                    return;
+                  }
+                  const qreal r = std::clamp((r0 + (r1 - r0) * k) / a, 0.0, 1.0);
+                  const qreal g = std::clamp((g0 + (g1 - g0) * k) / a, 0.0, 1.0);
+                  const qreal b = std::clamp((b0 + (b1 - b0) * k) / a, 0.0, 1.0);
+                  onStep(QColor::fromRgbF(static_cast<float>(r), static_cast<float>(g),
+                                          static_cast<float>(b), static_cast<float>(std::clamp(a, 0.0, 1.0))));
                 });
 }
 
