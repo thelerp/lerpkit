@@ -83,21 +83,11 @@ float liquidGaussianCdf(float x) {
     return (((0.00295448 * t2 - 0.0344543) * t2 + 0.168213) * t2 - 0.560546) * t + 0.5;
 }
 
-// BT.709 YCC tone & saturation composite: Y' = (white - black) * Y + black; Cb', Cr' = sat * (Cb, Cr).
+// BT.709 YCC tone & saturation composite: algebraic identity Y' + sat * (RGB - Y) (exact to 7 digits).
 vec3 liquidYccComposite(vec3 rgb, float whitePt, float blackPt, float sat, vec4 fillCol) {
-    float y  =  0.21260 * rgb.r + 0.71520 * rgb.g + 0.07220 * rgb.b;
-    float cb = -0.11457 * rgb.r - 0.38543 * rgb.g + 0.50000 * rgb.b;
-    float cr =  0.50000 * rgb.r - 0.45415 * rgb.g - 0.04585 * rgb.b;
-
-    float y2  = (whitePt - blackPt) * y + blackPt;
-    float cb2 = cb * sat;
-    float cr2 = cr * sat;
-
-    vec3 outRgb = vec3(
-        y2 + 1.57480 * cr2,
-        y2 - 0.18733 * cb2 - 0.46812 * cr2,
-        y2 + 1.85560 * cb2
-    );
+    float y      = dot(rgb, vec3(0.21260, 0.71520, 0.07220));
+    float y2     = (whitePt - blackPt) * y + blackPt;
+    vec3  outRgb = vec3(y2) + (rgb - vec3(y)) * sat;
     return outRgb * (1.0 - fillCol.a) + fillCol.rgb * fillCol.a;
 }
 
@@ -143,10 +133,37 @@ void liquidSupercircleSdf(vec2 pAbs, vec2 halfSz, float radius, vec2 arg2,
         return;
     }
 
+    vec2  qBox  = pAbs - halfSz;
+    // Exact 3-instruction fast path for circles (keypad/toolbar round glass buttons).
+    if (abs(halfSz.x - halfSz.y) < 0.5 && r >= min(halfSz.x, halfSz.y) - 0.5) {
+        float pLen = length(pAbs);
+        sdOut      = pLen - r;
+        gAbsOut    = pLen > 1e-5 ? (pAbs / pLen) : vec2(1.0, 0.0);
+        return;
+    }
     float rLead = r * 1.528665;
+    vec2  qLead = qBox + vec2(rLead);
+
+    // Exact algebraic fast paths for non-corner regions (~90% of a rounded rect/pill).
+    if (qLead.x <= 0.0 && qLead.y <= 0.0) {
+        sdOut   = max(qBox.x, qBox.y);
+        gAbsOut = qBox.x > qBox.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
+        return;
+    }
+    if (qLead.x <= 0.0 && qBox.y >= -r) {
+        sdOut   = qBox.y;
+        gAbsOut = vec2(0.0, 1.0);
+        return;
+    }
+    if (qLead.y <= 0.0 && qBox.x >= -r) {
+        sdOut   = qBox.x;
+        gAbsOut = vec2(1.0, 0.0);
+        return;
+    }
+
     float rEff  = mix(rLead, r, max(arg2.x, arg2.y));
-    vec2  qEff  = pAbs - halfSz + vec2(rEff);
-    vec2  qNorm = max((pAbs - halfSz + vec2(rLead)) / max(rLead, 1e-5), vec2(0.0));
+    vec2  qEff  = qBox + vec2(rEff);
+    vec2  qNorm = max(qLead / max(rLead, 1e-5), vec2(0.0));
 
     float L  = length(qNorm);
     float mx = max(qNorm.x, qNorm.y);
@@ -204,46 +221,30 @@ void liquidShapeSdf(vec2 ext, vec4 r4, vec2 pos, float continuousCurve, float ov
     gOval         = bLen > 1e-4 ? (blended / bLen) : gRaw;
 }
 
-float liquidShapeSdOnly(vec2 ext, vec4 r4, vec2 pos, float continuousCurve) {
-    float sd;
-    vec2  gRaw, gOval;
-    liquidShapeSdf(ext, r4, pos, continuousCurve, 0.0, sd, gRaw, gOval);
-    return sd;
-}
-
 // ── Backdrop Sampling & Material Stages ──
 
-// 13-tap 2-ring Gaussian-weighted backdrop blur with mipmap LOD acceleration.
-vec4 sampleBlurredBackdrop(vec2 uv, vec2 dx, vec2 dy, vec2 uvMin, vec2 uvMax, float blurPx) {
+// 5-tap rotated diamond filter with hardware trilinear mip LOD (smooth isotropic blur at ~2.6x lower bandwidth).
+vec4 sampleBackdropBase(vec2 uv, vec2 dx, vec2 dy, vec2 uvMin, vec2 uvMax, float blurPx) {
     if (blurPx <= 0.65) {
         return textureLod(backdropTex, clamp(uv, uvMin, uvMax), 0.0);
     }
-    float lod = clamp(log2(max(blurPx * 0.24, 1.0)), 0.0, 4.0);
-    vec2  r1  = vec2(blurPx * 0.44);
-    vec2  r2  = vec2(blurPx * 0.96);
+    float lod = clamp(log2(max(blurPx * 0.42, 1.0)), 0.0, 4.5);
+    vec2  rad = vec2(blurPx * 0.68);
+    vec2  d0  = ( 0.92388 * rad.x) * dx + ( 0.38268 * rad.y) * dy;
+    vec2  d1  = (-0.38268 * rad.x) * dx + ( 0.92388 * rad.y) * dy;
 
-    vec4 acc = textureLod(backdropTex, clamp(uv, uvMin, uvMax), lod) * 0.18;
-
-    const vec2 kInner[4] = vec2[4](
-        vec2( 0.92388,  0.38268), vec2(-0.38268,  0.92388),
-        vec2(-0.92388, -0.38268), vec2( 0.38268, -0.92388)
-    );
-    for (int i = 0; i < 4; ++i) {
-        vec2 o = kInner[i] * r1;
-        acc += textureLod(backdropTex, clamp(uv + o.x * dx + o.y * dy, uvMin, uvMax), lod) * 0.115;
-    }
-
-    const vec2 kOuter[8] = vec2[8](
-        vec2( 1.00000,  0.00000), vec2( 0.70711,  0.70711),
-        vec2( 0.00000,  1.00000), vec2(-0.70711,  0.70711),
-        vec2(-1.00000,  0.00000), vec2(-0.70711, -0.70711),
-        vec2( 0.00000, -1.00000), vec2( 0.70711, -0.70711)
-    );
-    for (int i = 0; i < 8; ++i) {
-        vec2 o = kOuter[i] * r2;
-        acc += textureLod(backdropTex, clamp(uv + o.x * dx + o.y * dy, uvMin, uvMax), lod) * 0.045;
-    }
+    vec4 acc = textureLod(backdropTex, clamp(uv, uvMin, uvMax), lod) * 0.28;
+    acc += textureLod(backdropTex, clamp(uv + d0, uvMin, uvMax), lod) * 0.18;
+    acc += textureLod(backdropTex, clamp(uv - d0, uvMin, uvMax), lod) * 0.18;
+    acc += textureLod(backdropTex, clamp(uv + d1, uvMin, uvMax), lod) * 0.18;
+    acc += textureLod(backdropTex, clamp(uv - d1, uvMin, uvMax), lod) * 0.18;
     return acc;
+}
+
+// Single-tap hardware trilinear mip LOD fetch for secondary optical layers (dispersion R/B, reflection, darken, bleed).
+vec4 sampleBackdropTap(vec2 uv, vec2 uvMin, vec2 uvMax, float blurPx) {
+    float lod = blurPx <= 0.65 ? 0.0 : clamp(log2(max(blurPx * 0.62, 1.0)), 0.0, 5.0);
+    return textureLod(backdropTex, clamp(uv, uvMin, uvMax), lod);
 }
 
 GlassOpticalParams glassResolveParams(float styleMode, float minDimDp, float strength) {
@@ -390,7 +391,7 @@ vec3 glassApplySelfLitMeniscus(vec3 col, vec2 gRaw, vec2 light, float depthDp,
                                float minDimDp, float luma, float strength,
                                vec3 neighborBleedRgb, float neighborBleedW, out float rimAmt) {
     rimAmt = 0.0;
-    if (strength <= 1e-4) return col;
+    if (strength <= 1e-4 || depthDp > 14.0) return col;
 
     const vec3 kRimCol = vec3(0.95, 0.97, 1.0);
     float rim  = clamp(optical.y, 0.0, 2.0) * strength * (1.0 + pointerAndState.y * 0.16 + pointerAndState.z * 0.24);
@@ -405,19 +406,19 @@ vec3 glassApplySelfLitMeniscus(vec3 col, vec2 gRaw, vec2 light, float depthDp,
     // Variable-thickness exponential liquid meniscus dissolving inward with zero hard edge.
     float rimDepth = mix(0.50, 1.25, clamp(envSpec, 0.0, 1.0));
     float hairline = exp(-pow(depthDp / rimDepth, 1.45));
-    float rimCore  = exp(-pow(depthDp / 0.80, 1.6));
+    float rimCore  = exp(-pow(depthDp * 1.25, 1.6));
 
     float highKey   = smoothstep(0.62, 0.92, luma);
-    float outerLip  = exp(-pow(depthDp / 0.70, 1.8));
+    float outerLip  = exp(-pow(depthDp * 1.4285714, 1.8));
     float darkDip   = rimCore * shadowArc * mix(0.11, 0.14, dark);
     float lightEdge = outerLip * highKey * (1.0 - dark * 0.45) * mix(0.11, 0.17, shadowArc);
     col *= 1.0 - clamp(darkDip + lightEdge, 0.0, 0.28);
 
     float rimMask = hairline * envSpec;
-    if (pointerAndState.x > 0.5) {
-        float pdDp = length(v_localDp - lightAndPointer.zw);
+    if (pointerAndState.x > 0.5 && hairline > 1e-4) {
+        vec2  pdDp = v_localDp - lightAndPointer.zw;
         float prDp = max(62.0, minDimDp * 0.82);
-        rimMask   += exp(-(pdDp * pdDp) / (prDp * prDp)) * hairline * 0.30;
+        rimMask   += exp(-dot(pdDp, pdDp) / (prDp * prDp)) * hairline * 0.30;
     }
 
     vec3  vivid       = mix(vec3(luma), col, tintParams.y);
@@ -454,13 +455,15 @@ vec3 glassApplySelfLitMeniscus(vec3 col, vec2 gRaw, vec2 light, float depthDp,
 }
 
 // Analytic Gaussian-ERF inner ring shadow masked inside the tile.
-vec3 glassApplyRingShadow(vec3 col, vec2 ext, vec4 rPx, vec2 pos, float pxScale,
-                          float depthDp, float strength, GlassOpticalParams p) {
-    if (strength <= 1e-4 || p.isClear) return col;
+vec3 glassApplyRingShadow(vec3 col, vec2 gRaw, float depthDp, float strength, GlassOpticalParams p) {
+    // Gaussian CDF is identically zero beyond depthDp >= 21.2 dp.
+    if (strength <= 1e-4 || p.isClear || depthDp > 21.5) return col;
+    // First-order SDF projection along outward normal avoids a 2nd per-pixel supercircle SDF evaluation.
+    float dRingDp = -depthDp - 3.0 * gRaw.y;
+    if (dRingDp <= -18.15) return col;
     float ringOpacity = p.isControl ? 0.065 : (p.isLightRegular ? 0.05 : 0.06);
     float ringRadius  = 5.0;
     float ringStroke  = 4.0;
-    float dRingDp     = liquidShapeSdOnly(ext, rPx, pos + vec2(0.0, -3.0) * pxScale, tintParams.w) / pxScale;
     float invR        = 0.70710678 / ringRadius;
     float ringBand    = clamp(liquidGaussianCdf(dRingDp * invR) - liquidGaussianCdf((dRingDp + ringStroke) * invR), 0.0, 1.0);
     float ringA       = ringBand * ringOpacity * strength * smoothstep(0.55, 1.45, depthDp);
@@ -472,24 +475,28 @@ vec3 glassApplyKeyFillRim(vec3 col, vec2 gRaw, vec2 light, float depthDp, float 
                           float minDimDp, float luma, float strength, GlassOpticalParams p,
                           vec3 neighborBleedRgb, float neighborBleedW, out float rimAmt) {
     rimAmt = 0.0;
-    if (strength <= 1e-4) return col;
+    if (strength <= 1e-4 || (depthDp > 9.5 && neighborBleedW <= 1e-4)) return col;
 
     float rim     = clamp(optical.y, 0.0, 2.0) * strength * (1.0 + pointerAndState.y * 0.16 + pointerAndState.z * 0.24);
     float highKey = smoothstep(0.62, 0.92, clamp(luma, 0.0, 1.0));
 
-    float dp        = dot(light, gRaw);
-    float spreadCos = cos(p.isClear ? 1.32 : 1.309);
-    vec2  rawLobes  = clamp((vec2(dp, -dp) - vec2(spreadCos)) / max(1.0 - spreadCos, 1e-4), 0.0, 1.0);
-    vec2  curvLobes = rawLobes / max(vec2(1.0) + vec2(0.40) * (vec2(1.0) - rawLobes), vec2(1e-4));
-    float dirLit    = clamp(curvLobes.x + curvLobes.y, 0.0, 1.0);
+    float dp           = dot(light, gRaw);
+    float spreadCos    = p.isClear ? 0.24817545 : 0.25881606;
+    float invSpreadDen = p.isClear ? 1.3300974 : 1.3491927;
+    vec2  rawLobes     = clamp((vec2(dp, -dp) - vec2(spreadCos)) * invSpreadDen, 0.0, 1.0);
+    vec2  curvLobes    = rawLobes / (vec2(1.0) + vec2(0.40) * (vec2(1.0) - rawLobes));
+    float dirLit       = clamp(curvLobes.x + curvLobes.y, 0.0, 1.0);
 
     // Subtle recessed bevel wall on unlit flanks just inside the outer rim.
-    float unlitFlank  = pow(clamp(1.0 - dirLit * 1.45, 0.0, 1.0), 1.25);
-    float troughRise  = smoothstep(0.55, 1.15, depthDp);
-    float troughDecay = exp(-pow(max(depthDp - 1.20, 0.0) / 1.55, 1.30));
-    float negH        = troughRise * troughDecay * unlitFlank * strength;
-    float negBias     = p.isControl ? -0.115 : (p.isClear ? -0.065 : -0.055);
-    col = max(col * (1.0 + (negBias * negH) * (3.0 - 2.0 * clamp(col, 0.0, 1.0))), vec3(0.0));
+    float unlitRaw = clamp(1.0 - dirLit * 1.45, 0.0, 1.0);
+    if (depthDp > 0.55 && depthDp < 8.5 && unlitRaw > 1e-4) {
+        float unlitFlank  = unlitRaw * sqrt(sqrt(unlitRaw));
+        float troughRise  = smoothstep(0.55, 1.15, depthDp);
+        float troughDecay = exp(-pow(max(depthDp - 1.20, 0.0) * 0.6451613, 1.30));
+        float negH        = troughRise * troughDecay * unlitFlank * strength;
+        float negBias     = p.isControl ? -0.115 : (p.isClear ? -0.065 : -0.055);
+        col = max(col * (1.0 + (negBias * negH) * (3.0 - 2.0 * clamp(col, 0.0, 1.0))), vec3(0.0));
+    }
 
     // Anti-aliased specular rim band + lit 12:00/6:00 Hermite highlight shoulder.
     float fwDp      = max(aaDp, 0.40);
@@ -498,19 +505,21 @@ vec3 glassApplyKeyFillRim(vec3 col, vec2 gRaw, vec2 light, float depthDp, float 
     float innerEdge = 1.0 - smoothstep(rimW - fwDp * 0.85, rimW + fwDp * 0.65, depthDp);
     float bandFall  = mix(innerEdge, 1.0 - smoothstep(0.0, 1.0, tRim), 0.72);
     float razorLip  = bandFall * innerEdge;
-    float shoulder = smoothstep(0.02, 0.35, depthDp)
-                   * exp(-pow(max(depthDp - 0.50, 0.0) / 1.95, 1.35))
-                   * pow(dirLit, 1.35) * 0.24;
-
-    col = col * (1.0 + (0.30 * shoulder * strength) * (3.0 - 2.0 * clamp(col, 0.0, 1.0)));
+    float shoulder  = 0.0;
+    if (dirLit > 1e-4 && depthDp > 0.02) {
+        shoulder = smoothstep(0.02, 0.35, depthDp)
+                 * exp(-pow(max(depthDp - 0.50, 0.0) * 0.5128205, 1.35))
+                 * pow(dirLit, 1.35) * 0.24;
+        col = col * (1.0 + (0.30 * shoulder * strength) * (3.0 - 2.0 * clamp(col, 0.0, 1.0)));
+    }
 
     float flankRim = p.isControl ? 0.22 : (p.isClear ? 0.18 : 0.14);
     float rimMask  = razorLip * (flankRim + dirLit * (1.0 - flankRim)) + shoulder * 0.52;
 
-    if (pointerAndState.x > 0.5) {
-        float pdDp = length(v_localDp - lightAndPointer.zw);
+    if (pointerAndState.x > 0.5 && razorLip > 1e-4) {
+        vec2  pdDp = v_localDp - lightAndPointer.zw;
         float prDp = max(62.0, minDimDp * 0.82);
-        rimMask   += exp(-(pdDp * pdDp) / (prDp * prDp)) * razorLip * 0.28;
+        rimMask   += exp(-dot(pdDp, pdDp) / (prDp * prDp)) * razorLip * 0.28;
     }
 
     vec3 rimCol = mix(liquidVibrantRim(col), vec3(1.0), p.isControl ? 0.64 : (p.isLightRegular ? 0.70 : 0.52));
@@ -533,6 +542,8 @@ vec3 glassApplyKeyFillRim(vec3 col, vec2 gRaw, vec2 light, float depthDp, float 
         rimMask = max(rimMask, dropLip * dropShape * 0.95);
     }
 
+    if (rimMask <= 1e-4) return col;
+
     float rimGain = p.isControl ? 0.96 : (p.isLightRegular ? 1.02 : (p.isClear ? 0.96 : 0.84));
     rimAmt        = clamp(rimMask * rim * rimGain, 0.0, 0.95);
     vec3 lifted   = max(col, rimCol);
@@ -543,8 +554,7 @@ void main() {
     float pxScale = max(dpr, 1.0);
     vec2  ext     = sizeAndParams.xy * pxScale;
     if (ext.x < 1.0 || ext.y < 1.0) {
-        fragColor = vec4(0.0);
-        return;
+        discard;
     }
 
     vec2  pos      = v_localDp * pxScale;
@@ -562,19 +572,17 @@ void main() {
     float aa        = max(max(fwidth(sd) * 0.75, (abs(gRaw.x) + abs(gRaw.y)) * 0.72), 0.80);
     float edgeAlpha = 1.0 - smoothstep(-aa, aa, sd);
     if (edgeAlpha <= 1e-4) {
-        fragColor = vec4(0.0);
-        return;
+        discard;
     }
 
     float depthDp = max(-sd, 0.0) / pxScale;
     float dSigned = -depthDp;
-    float sInDp   = liquidQc(depthDp, p.innerAmtDp, p.innerHeightDp);
-    float sOutDp  = liquidQc(depthDp, p.outerAmtDp, p.outerHeightDp);
     vec2  light   = dot(lightAndPointer.xy, lightAndPointer.xy) > 1e-4 ? lightAndPointer.xy : kDefaultLight;
 
     vec3  col;
     float luma;
     float bodyAlpha = tintColor.a;
+    float rimAmt    = 0.0;
 
     if (hasBackdrop > 0.5) {
         vec2 uvSample = pointerAndState.w > 0.5 ? vec2(v_uv.x, 1.0 - v_uv.y) : v_uv;
@@ -586,24 +594,45 @@ void main() {
         vec2 uvMin = uvPad;
         vec2 uvMax = vec2(1.0) - uvPad;
 
-        float baseBlurPx  = max(neighborMeta.z, 0.0) * pxScale;
+        float baseBlurPx = max(neighborMeta.z, 0.0) * pxScale;
+        float earlyDp    = p.isRegular ? max(55.0 * sizeFrac + 1.0, 21.5)
+                                       : max(max(p.innerHeightDp, p.outerHeightDp + 2.5), 21.5);
+
+        if (strength <= 1e-4 || depthDp > earlyDp) {
+            // Flat interior fast path: single 5-tap mip blur, skip refraction/reflection/ring/rim.
+            vec4 c = sampleBackdropBase(baseUV, dx, dy, uvMin, uvMax, baseBlurPx);
+            col    = liquidApplyFaceMatrix(liquidUnpremul(c), tintParams.x, tintParams.y, p, luma);
+            bodyAlpha = max(c.a, tintColor.a);
+            float stateLift = pointerAndState.y * mix(0.03, 0.06, dark) + pointerAndState.z * mix(0.05, 0.09, dark);
+            col = clamp(col + vec3(stateLift), 0.0, 1.2);
+            col = liquidApplyGrain(col, tintParams.z);
+            float finalAlpha = clamp(bodyAlpha, 0.0, 1.0) * edgeAlpha * qt_Opacity;
+            fragColor = vec4(max(col, vec3(0.0)) * finalAlpha, finalAlpha);
+            return;
+        }
+
+        float sInDp       = liquidQc(depthDp, p.innerAmtDp, p.innerHeightDp);
+        float sOutDp      = liquidQc(depthDp, p.outerAmtDp, p.outerHeightDp);
         vec4  blurDists   = vec4(p.innerAmtDp * 0.85, -p.innerHeightDp * 0.90, 0.0, 0.0);
         vec4  blurAlphas  = vec4(p.wallMinBlur, -(1.0 - p.wallMinBlur), 0.0, 0.0);
         float innerBlurPx = liquidBlurRadius4Stop(sInDp + dSigned, baseBlurPx, blurDists, blurAlphas);
 
         vec2  dispInPx = g * (sInDp * pxScale);
         float lensWall = clamp(1.0 - depthDp / max(p.innerHeightDp, 1.0), 0.0, 1.0);
-        float disperse = clamp(optical.w, 0.0, 0.5) * strength * pow(lensWall, 1.6);
+        float effDisp  = p.isControl ? 0.0 : clamp(optical.w, 0.0, 0.5);
+        float disperse = (effDisp > 1e-4 && lensWall > 1e-4) ? (effDisp * strength * pow(lensWall, 1.6)) : 0.0;
         vec3  innerRgb;
         float bgAlpha;
+        bool  sampledBaseUV = false;
 
-        if (strength <= 1e-4 || abs(sInDp) < 0.05) {
-            vec4 c   = sampleBlurredBackdrop(baseUV, dx, dy, uvMin, uvMax, baseBlurPx);
-            innerRgb = liquidUnpremul(c);
-            bgAlpha  = c.a;
+        if (abs(sInDp) < 0.05) {
+            vec4 c        = sampleBackdropBase(baseUV, dx, dy, uvMin, uvMax, baseBlurPx);
+            innerRgb      = liquidUnpremul(c);
+            bgAlpha       = c.a;
+            sampledBaseUV = true;
         } else if (disperse <= 1e-3 || dot(dispInPx, dispInPx) < 0.25) {
             vec2 uv  = baseUV + dispInPx.x * dx + dispInPx.y * dy;
-            vec4 c   = sampleBlurredBackdrop(uv, dx, dy, uvMin, uvMax, innerBlurPx);
+            vec4 c   = sampleBackdropBase(uv, dx, dy, uvMin, uvMax, innerBlurPx);
             innerRgb = liquidUnpremul(c);
             bgAlpha  = c.a;
         } else {
@@ -611,44 +640,45 @@ void main() {
             vec2  uvR    = baseUV + dispInPx.x * (1.0 - disperse) * dx + dispInPx.y * (1.0 - disperse) * dy;
             vec2  uvB    = baseUV + dispInPx.x * (1.0 + disperse) * dx + dispInPx.y * (1.0 + disperse) * dy;
             float chBlur = innerBlurPx * 0.78;
-            vec4  s2     = sampleBlurredBackdrop(uvG, dx, dy, uvMin, uvMax, innerBlurPx);
-            vec4  s0     = sampleBlurredBackdrop(uvR, dx, dy, uvMin, uvMax, chBlur);
-            vec4  s4     = sampleBlurredBackdrop(uvB, dx, dy, uvMin, uvMax, chBlur);
+            vec4  s2     = sampleBackdropBase(uvG, dx, dy, uvMin, uvMax, innerBlurPx);
+            vec4  s0     = sampleBackdropTap(uvR, uvMin, uvMax, chBlur);
+            vec4  s4     = sampleBackdropTap(uvB, uvMin, uvMax, chBlur);
             innerRgb     = vec3(liquidUnpremul(s0).r, liquidUnpremul(s2).g, liquidUnpremul(s4).b);
             bgAlpha      = s2.a;
         }
 
-        if (p.blurFillDarken > 1e-4 && strength > 1e-4) {
-            vec3 bfRgb = liquidUnpremul(sampleBlurredBackdrop(baseUV, dx, dy, uvMin, uvMax, p.blurFillRadiusDp * pxScale));
+        if (p.blurFillDarken > 1e-4 && !sampledBaseUV) {
+            vec3 bfRgb = liquidUnpremul(sampleBackdropTap(baseUV, uvMin, uvMax, p.blurFillRadiusDp * pxScale));
             innerRgb   = mix(innerRgb, min(innerRgb, bfRgb), p.blurFillDarken * strength);
         }
 
         vec3 refracted = innerRgb;
-        if (strength > 1e-4 && p.refOpacity > 1e-4 && depthDp < p.outerHeightDp + 2.5) {
+        if (p.refOpacity > 1e-4 && depthDp < p.outerHeightDp + 2.5) {
             float refMix = clamp((dSigned - p.refDist0) / max(p.refDist1 - p.refDist0, 1e-4), 0.0, 1.0) * p.refOpacity * strength;
             if (refMix > 1e-3) {
                 vec2  dispOutPx   = g * (sOutDp * pxScale);
                 vec2  uvOut       = baseUV + dispOutPx.x * dx + dispOutPx.y * dy;
                 float outerBlurPx = liquidBlurRadius4Stop(sOutDp + dSigned, baseBlurPx, blurDists, blurAlphas);
-                vec4  cOut        = sampleBlurredBackdrop(uvOut, dx, dy, uvMin, uvMax, outerBlurPx);
+                vec4  cOut        = sampleBackdropTap(uvOut, uvMin, uvMax, outerBlurPx);
                 refracted         = mix(innerRgb, liquidUnpremul(cOut), refMix);
             }
         }
 
         col = liquidApplyFaceMatrix(refracted, tintParams.x, tintParams.y, p, luma);
 
-        if (p.isRegular && strength > 1e-4) {
+        if (p.isRegular) {
             float bleedH   = 55.0 * sizeFrac;
             float bleedAmt = liquidQc(depthDp, bleedH, bleedH);
             if (bleedAmt > 1e-3) {
                 float bleedEnv  = bleedAmt / max(bleedH, 1.0);
                 vec2  bleedPx   = g * (bleedAmt * pxScale);
                 vec2  uvBleed   = baseUV + bleedPx.x * dx + bleedPx.y * dy;
-                vec4  cBleed    = sampleBlurredBackdrop(uvBleed, dx, dy, uvMin, uvMax, max(baseBlurPx * 1.8, 20.0 * pxScale));
+                vec4  cBleed    = sampleBackdropTap(uvBleed, uvMin, uvMax, max(baseBlurPx * 1.8, 20.0 * pxScale));
                 vec3  bleedRgb  = liquidYccComposite(liquidUnpremul(cBleed), 0.75, 0.125, 1.10, vec4(0.0));
                 float faceLuma  = clamp(dot(col, vec3(0.2125, 0.7154, 0.0721)), 0.0, 1.0);
                 float bleedTerm = dark > 0.5 ? (1.0 - faceLuma) : faceLuma;
-                float bleedW    = pow(bleedTerm * bleedTerm, 2.0) * 0.24 * bleedEnv * strength;
+                float bt2       = bleedTerm * bleedTerm;
+                float bleedW    = (bt2 * bt2) * 0.24 * bleedEnv * strength;
                 col             = mix(col, bleedRgb, clamp(bleedW, 0.0, 0.45));
             }
         }
@@ -656,31 +686,33 @@ void main() {
         bodyAlpha = max(bgAlpha, tintColor.a);
         float stateLift = pointerAndState.y * mix(0.03, 0.06, dark) + pointerAndState.z * mix(0.05, 0.09, dark);
         col = clamp(col + vec3(stateLift), 0.0, 1.2);
+
+        vec3  neighborBleedRgb;
+        float neighborBleedW;
+        glassCollectNeighborBleed(gRaw, depthDp, luma, strength, neighborBleedRgb, neighborBleedW);
+
+        col = glassApplyRingShadow(col, gRaw, depthDp, strength, p);
+        col = glassApplyKeyFillRim(col, gRaw, light, depthDp, aa / pxScale, minDimDp, luma, strength, p,
+                                   neighborBleedRgb, neighborBleedW, rimAmt);
     } else {
         col  = tintColor.rgb;
         luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
         float stateLift = pointerAndState.y * mix(0.04, 0.07, dark) + pointerAndState.z * mix(0.06, 0.11, dark);
         float ptrGlow   = 0.0;
-        if (pointerAndState.x > 0.5) {
-            float pdDp = length(v_localDp - lightAndPointer.zw);
+        if (pointerAndState.x > 0.5 && pointerAndState.y > 1e-4) {
+            vec2  pdDp = v_localDp - lightAndPointer.zw;
             float prDp = max(minDimDp * 0.72, 28.0);
-            ptrGlow    = exp(-(pdDp * pdDp) / (prDp * prDp)) * pointerAndState.y * mix(0.04, 0.065, dark);
+            ptrGlow    = exp(-dot(pdDp, pdDp) / (prDp * prDp)) * pointerAndState.y * mix(0.04, 0.065, dark);
         }
         col = clamp(col + vec3(stateLift + ptrGlow), 0.0, 1.0);
-    }
 
-    vec3  neighborBleedRgb;
-    float neighborBleedW;
-    glassCollectNeighborBleed(gRaw, depthDp, luma, strength, neighborBleedRgb, neighborBleedW);
-
-    float rimAmt;
-    if (hasBackdrop > 0.5) {
-        col = glassApplyRingShadow(col, ext, rPx, pos, pxScale, depthDp, strength, p);
-        col = glassApplyKeyFillRim(col, gRaw, light, depthDp, aa / pxScale, minDimDp, luma, strength, p,
-                                   neighborBleedRgb, neighborBleedW, rimAmt);
-    } else {
-        col = glassApplySelfLitMeniscus(col, gRaw, light, depthDp, minDimDp, luma, strength,
-                                        neighborBleedRgb, neighborBleedW, rimAmt);
+        if (strength > 1e-4 && depthDp <= 14.0) {
+            vec3  neighborBleedRgb;
+            float neighborBleedW;
+            glassCollectNeighborBleed(gRaw, depthDp, luma, strength, neighborBleedRgb, neighborBleedW);
+            col = glassApplySelfLitMeniscus(col, gRaw, light, depthDp, minDimDp, luma, strength,
+                                            neighborBleedRgb, neighborBleedW, rimAmt);
+        }
     }
 
     col = liquidApplyGrain(col, tintParams.z);

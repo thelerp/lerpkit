@@ -53,10 +53,10 @@ void configureBackdropLayer(QQuickItem* source) {
   if (!source || !source->window()) return;
   auto* layer = QQuickItemPrivate::get(source)->layer();
   if (!source->isTextureProvider()) {
-    layer->setEnabled(true);
-    layer->setSmooth(true);
+    if (!layer->enabled()) layer->setEnabled(true);
+    if (!layer->smooth()) layer->setSmooth(true);
   }
-  layer->setMipmap(true);
+  if (!layer->mipmap()) layer->setMipmap(true);
 }
 
 void refreshSubtreeGlassGroups(QQuickItem* root) {
@@ -340,6 +340,8 @@ public:
 
   State state;
   QSGTexture* texture = nullptr;
+  float lastGeomW = -1.0f;
+  float lastGeomH = -1.0f;
 };
 
 class LiquidGlassShader final : public QSGMaterialShader {
@@ -355,7 +357,7 @@ public:
     setShader(FragmentStage, frag);
   }
 
-  bool updateUniformData(RenderState& rstate, QSGMaterial* newMat, QSGMaterial*) override {
+  bool updateUniformData(RenderState& rstate, QSGMaterial* newMat, QSGMaterial* oldMat) override {
     QByteArray* buf = rstate.uniformData();
     if (!buf || buf->size() < static_cast<qsizetype>(sizeof(LiquidGlassUniforms))) {
       return false;
@@ -412,6 +414,10 @@ public:
     std::memcpy(u.neighborGeom, s.neighborGeom, sizeof(u.neighborGeom));
     std::memcpy(u.neighborColor, s.neighborColor, sizeof(u.neighborColor));
 
+    if (oldMat != nullptr && !rstate.isMatrixDirty() && !rstate.isOpacityDirty()
+        && std::memcmp(buf->constData(), &u, sizeof(u)) == 0) {
+      return false;
+    }
     std::memcpy(buf->data(), &u, sizeof(u));
     return true;
   }
@@ -707,7 +713,8 @@ QSGNode* LiquidGlassSurface::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeDa
 
   auto* node = static_cast<QSGGeometryNode*>(oldNode);
   LiquidGlassMaterial* mat = nullptr;
-  if (!node) {
+  const bool isNewNode = (node == nullptr);
+  if (isNewNode) {
     node = new QSGGeometryNode();
     auto* geom = new QSGGeometry(QSGGeometry::defaultAttributes_TexturedPoint2D(), 4);
     geom->setDrawingMode(QSGGeometry::DrawTriangleStrip);
@@ -722,17 +729,23 @@ QSGNode* LiquidGlassSurface::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeDa
 
   // Expand quad by 1.0 dp on all sides so outer smoothstep AA at sd == 0 is never
   // clipped by the triangle boundary on top/bottom/left/right tangents.
-  const float pad = 1.0f;
-  const float uMin = -pad / static_cast<float>(w);
-  const float uMax = 1.0f + pad / static_cast<float>(w);
-  const float vMin = -pad / static_cast<float>(h);
-  const float vMax = 1.0f + pad / static_cast<float>(h);
-  auto* v = node->geometry()->vertexDataAsTexturedPoint2D();
-  v[0].set(-pad, -pad, uMin, vMin);
-  v[1].set(static_cast<float>(w) + pad, -pad, uMax, vMin);
-  v[2].set(-pad, static_cast<float>(h) + pad, uMin, vMax);
-  v[3].set(static_cast<float>(w) + pad, static_cast<float>(h) + pad, uMax, vMax);
-  node->markDirty(QSGNode::DirtyGeometry);
+  const float wf = static_cast<float>(w);
+  const float hf = static_cast<float>(h);
+  if (isNewNode || mat->lastGeomW != wf || mat->lastGeomH != hf) {
+    const float pad = 1.0f;
+    const float uMin = -pad / wf;
+    const float uMax = 1.0f + pad / wf;
+    const float vMin = -pad / hf;
+    const float vMax = 1.0f + pad / hf;
+    auto* v = node->geometry()->vertexDataAsTexturedPoint2D();
+    v[0].set(-pad, -pad, uMin, vMin);
+    v[1].set(wf + pad, -pad, uMax, vMin);
+    v[2].set(-pad, hf + pad, uMin, vMax);
+    v[3].set(wf + pad, hf + pad, uMax, vMax);
+    mat->lastGeomW = wf;
+    mat->lastGeomH = hf;
+    node->markDirty(QSGNode::DirtyGeometry);
+  }
 
   QSGTexture* liveTex = nullptr;
   if (m_backdropSource && m_backdropSource->window() == window() && m_backdropSource->isTextureProvider()) {
