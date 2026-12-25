@@ -78,6 +78,7 @@ class Clamp final : public QQuickItem {
   Q_OBJECT
 public:
   explicit Clamp(QQuickItem* parent = nullptr);
+  ~Clamp() override;
 
   void setMaximumSize(qreal maxPx);
   void setTighteningThreshold(qreal thresholdPx);
@@ -105,6 +106,7 @@ class WrapBox final : public QQuickItem {
   Q_OBJECT
 public:
   explicit WrapBox(QQuickItem* parent = nullptr);
+  ~WrapBox() override;
 
   void setSpacing(qreal horizontalGap, qreal verticalGap = -1.0);
   void setPadding(qreal vertical, qreal horizontal);

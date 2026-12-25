@@ -252,6 +252,13 @@ Clamp::Clamp(QQuickItem* parent)
   setImplicitHeight(0.0);
 }
 
+Clamp::~Clamp() {
+  if (m_child) {
+    disconnect(m_child, nullptr, this, nullptr);
+    m_child.clear();
+  }
+}
+
 void Clamp::setMaximumSize(qreal maxPx) {
   m_maxSize = std::max<qreal>(120.0, maxPx);
   polish();
@@ -297,7 +304,7 @@ void Clamp::itemChange(ItemChange change, const ItemChangeData& value) {
 void Clamp::updatePolish() { layoutChild(); }
 
 void Clamp::layoutChild() {
-  if (!m_child) {
+  if (!m_child || m_child->parentItem() != this) {
     setImplicitHeight(m_padV * 2.0);
     return;
   }
@@ -332,6 +339,13 @@ void Clamp::layoutChild() {
 
 // WrapBox
 WrapBox::WrapBox(QQuickItem* parent) : QQuickItem(parent) {}
+
+WrapBox::~WrapBox() {
+  for (auto& c : m_children) {
+    if (c) disconnect(c, nullptr, this, nullptr);
+  }
+  m_children.clear();
+}
 
 void WrapBox::setSpacing(qreal horizontalGap, qreal verticalGap) {
   m_hGap = std::max<qreal>(0.0, horizontalGap);
@@ -390,7 +404,7 @@ void WrapBox::relayout() {
 
   for (auto& ptr : m_children) {
     QQuickItem* c = ptr.data();
-    if (!c || !c->isVisible()) continue;
+    if (!c || c->parentItem() != this || !c->isVisible()) continue;
     if (auto* f = qobject_cast<FlexItem*>(c)) f->relayout(false);
 
     const qreal cw = (c->implicitWidth() > 0.0) ? c->implicitWidth() : c->width();
