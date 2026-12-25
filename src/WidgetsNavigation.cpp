@@ -340,7 +340,7 @@ TabBar::TabBar(QQuickItem* parent)
 void TabBar::syncTrackTheme() {
   const bool dark = Theme::instance().isDark();
   const ColorRole trackRole = dark ? ColorRole::Surface : ColorRole::SurfaceLow;
-  const ColorRole activeRole = dark ? ColorRole::SurfaceHigh : ColorRole::Surface;
+  const ColorRole activeRole = dark ? ColorRole::SurfaceHigh : ColorRole::PopoverBg;
   if (m_track) {
     m_track->setBackground(trackRole, Tokens::Radius::Pill);
     m_track->setCornerCurve(CornerCurve::Circular);
@@ -368,10 +368,6 @@ void TabBar::positionActivePill(bool animate) {
   const qreal tx = target->x();
   const qreal tw = target->width();
   if (tw <= 1.0) return;
-
-  const bool dark = Theme::instance().isDark();
-  m_activePill->setBackground(dark ? ColorRole::SurfaceHigh : ColorRole::Surface, Tokens::Radius::Pill);
-  m_activePill->setCornerCurve(CornerCurve::Circular);
 
   const bool hadPrev = m_pillInitialized && m_activePill->isVisible() && m_activePill->width() > 1.0;
   m_activePill->setVisible(true);

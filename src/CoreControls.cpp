@@ -596,8 +596,9 @@ void Segmented::setControlHeight(qreal h) {
 void Segmented::setOnChanged(std::function<void(int)> cb) { m_onChanged = std::move(cb); }
 
 void Segmented::syncVisuals() {
+  const bool dark = Theme::instance().isDark();
   asCRect(m_track)->setColor(resolveColor(ColorRole::SurfaceLow));
-  asCRect(m_pill)->setColor(resolveColor(ColorRole::SurfaceHigh));
+  asCRect(m_pill)->setColor(resolveColor(dark ? ColorRole::SurfaceHigh : ColorRole::PopoverBg));
   const QString& fam = Theme::instance().fontFamily();
   for (int i = 0; i < static_cast<int>(m_segs.size()); ++i) {
     auto* lbl = asText(m_segs[static_cast<std::size_t>(i)].label);
@@ -773,7 +774,7 @@ bool TextField::dispatchKeyPress(int key, Qt::KeyboardModifiers mods) {
 void TextField::syncVisuals() {
   auto* bg = asCRect(m_bgRect);
   const bool winActive = detail::isItemWindowActive(this);
-  bg->setColor(resolveColor(ColorRole::Surface));
+  bg->setColor(resolveColor(ColorRole::SurfaceHigh));
   bg->setBorderColor(resolveColor(ColorRole::FocusRing));
   bg->setBorderWidth((m_focused && winActive) ? Tokens::Border::Focus : 0.0);
 
