@@ -349,25 +349,19 @@ void EntryRow::setOnApply(std::function<void(const QString&)> cb) { m_onApply = 
 
 // SpinRow
 SpinRow::SpinRow(QQuickItem* parent) : ActionRow(parent) {
-  auto* group = new ButtonGroup();
-  group->setControlHeight(32.0);
+  auto* wrap = new FlexItem(FlexDirection::Row);
+  wrap->setAlign(FlexAlign::Center);
+  wrap->setSpacing(Tokens::Space::Xxs);
 
-  m_decBtn = new Button();
-  m_decBtn->setIcon(IconId::Minus);
-  m_decBtn->setIconSize(13.0);
-  m_decBtn->setVariant(ButtonVariant::Ghost);
-  m_decBtn->setRadius(0.0);
-  m_decBtn->setControlHeight(30.0);
-  m_decBtn->setFixedWidth(30.0);
-  m_decBtn->setOnClick([this]() { stepBy(-m_step); });
-  group->addSegment(m_decBtn, 0.0);
+  m_decBtn = makeIconButton(IconId::Minus, [this]() { stepBy(-m_step); },
+                            Tokens::ControlSize::Sm, 13.0, ButtonVariant::Ghost, true);
+  wrap->addChild(m_decBtn, 0.0);
 
   auto* valCell = new FlexItem(FlexDirection::Row);
   valCell->setAlign(FlexAlign::Center);
   valCell->setJustify(FlexJustify::Center);
-  valCell->setBackground(ColorRole::SurfaceHigh, 0.0);
-  valCell->setFixedWidth(64.0);
-  valCell->setFixedHeight(30.0);
+  valCell->setFixedWidth(54.0);
+  valCell->setFixedHeight(Tokens::ControlSize::Sm);
 
   m_valLbl = new Label();
   m_valLbl->setFontSize(Tokens::Type::BodySm);
@@ -375,19 +369,13 @@ SpinRow::SpinRow(QQuickItem* parent) : ActionRow(parent) {
   m_valLbl->setColorRole(ColorRole::Text);
   m_valLbl->setTextAlign(TextAlign::Center);
   valCell->addChild(m_valLbl, 0.0);
-  group->addSegment(valCell, 0.0);
+  wrap->addChild(valCell, 0.0);
 
-  m_incBtn = new Button();
-  m_incBtn->setIcon(IconId::Plus);
-  m_incBtn->setIconSize(13.0);
-  m_incBtn->setVariant(ButtonVariant::Ghost);
-  m_incBtn->setRadius(0.0);
-  m_incBtn->setControlHeight(30.0);
-  m_incBtn->setFixedWidth(30.0);
-  m_incBtn->setOnClick([this]() { stepBy(m_step); });
-  group->addSegment(m_incBtn, 0.0);
+  m_incBtn = makeIconButton(IconId::Plus, [this]() { stepBy(m_step); },
+                            Tokens::ControlSize::Sm, 13.0, ButtonVariant::Ghost, true);
+  wrap->addChild(m_incBtn, 0.0);
 
-  addSuffix(group);
+  addSuffix(wrap);
   syncValue();
 }
 

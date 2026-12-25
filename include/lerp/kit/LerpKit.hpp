@@ -871,7 +871,7 @@ private:
   std::vector<QString> m_options;
   int m_selected = 0;
   qreal m_fixedWidth = 0.0;
-  bool m_flat = false;
+  bool m_flat = true;
   bool m_enabled = true;
   bool m_hovered = false;
   bool m_focused = false;

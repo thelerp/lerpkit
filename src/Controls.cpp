@@ -680,6 +680,10 @@ void showContextMenu(Window* win, QPointF windowPos, const std::vector<MenuItem>
   win->showPopupMenu(menu, windowPos);
 }
 
+namespace {
+constexpr qreal kComboChevronSize = 13.0;
+} // namespace
+
 // ComboBox (Dropdown anchored to Window::OverlayLayer)
 ComboBox::ComboBox(QQuickItem* parent)
     : QQuickItem(parent) {
@@ -692,13 +696,14 @@ ComboBox::ComboBox(QQuickItem* parent)
   lbl->setTextFormat(QQuickText::PlainText);
   lbl->setFont(Theme::instance().uiFont(Tokens::Type::BodySm));
   lbl->setVAlign(QQuickText::AlignVCenter);
+  lbl->setHAlign(m_flat ? QQuickText::AlignRight : QQuickText::AlignLeft);
   lbl->setElideMode(QQuickText::ElideRight);
   m_label = lbl;
 
   m_chevron = new Icon(this);
-  m_chevron->setIcon(IconId::ChevUD);
-  m_chevron->setSize(13.0);
-  m_chevron->setColorRole(ColorRole::TextMuted);
+  m_chevron->setIcon(m_flat ? IconId::ChevD : IconId::ChevUD);
+  m_chevron->setSize(kComboChevronSize);
+  m_chevron->setColorRole(ColorRole::TextSecondary);
 
   auto* ma = new QQuickMouseArea(this);
   ma->setHoverEnabled(true);
@@ -805,18 +810,36 @@ void ComboBox::openPopup() {
     };
     items.push_back(std::move(mi));
   }
-  const QPointF anchor = mapToScene(QPointF(0.0, height() + 4.0));
-  showContextMenu(win, anchor, items, std::max<qreal>(width(), 160.0));
+  const qreal menuW = std::max<qreal>(m_flat ? m_bgRect->width() : width(), 160.0);
+  const QPointF anchor = m_flat
+      ? mapToScene(QPointF(width() - menuW, height() + Tokens::Space::Xs))
+      : mapToScene(QPointF(0.0, height() + Tokens::Space::Xs));
+  showContextMenu(win, anchor, items, menuW);
 }
 
 void ComboBox::syncVisuals() {
+  auto* lbl = asText(m_label);
+  lbl->setText(currentText());
+  lbl->setColor(resolveColor(ColorRole::Text));
+  applyFontFamily(lbl, Theme::instance().fontFamily());
+  layoutParts();
+
   auto* bg = asCRect(m_bgRect);
+  QColor targetBg;
   if (m_flat) {
-    bg->setColor(m_hovered ? resolveColor(ColorRole::HoverOverlay) : QColor(Qt::transparent));
+    targetBg = (m_hovered && m_enabled) ? resolveColor(ColorRole::HoverOverlay) : QColor(Qt::transparent);
   } else {
-    QColor c = resolveColor(ColorRole::SurfaceHigh);
-    if (m_hovered) c = shiftLum(c, 112);
-    bg->setColor(c);
+    targetBg = resolveColor(ColorRole::SurfaceHigh);
+    if (m_hovered && m_enabled) targetBg = shiftLum(targetBg, 112);
+  }
+  if (isVisible() && window() != nullptr && width() > 0.0 && bg->color().isValid() && bg->color() != targetBg) {
+    QPointer<QQuickItem> bgGuard(m_bgRect);
+    detail::animateColor(this, "combo_bg", bg->color(), targetBg, 95, [bgGuard](const QColor& c) {
+      if (bgGuard) asCRect(bgGuard.data())->setColor(c);
+    });
+  } else {
+    detail::stopTaggedAnim(this, "combo_bg");
+    bg->setColor(targetBg);
   }
   if (m_focused && m_enabled) {
     bg->setBorderColor(resolveColor(ColorRole::FocusRing));
@@ -824,10 +847,6 @@ void ComboBox::syncVisuals() {
   } else {
     bg->setBorderWidth(0.0);
   }
-  auto* lbl = asText(m_label);
-  lbl->setText(currentText());
-  lbl->setColor(resolveColor(ColorRole::Text));
-  applyFontFamily(lbl, Theme::instance().fontFamily());
 }
 
 void ComboBox::keyPressEvent(QKeyEvent* ev) {
@@ -843,11 +862,32 @@ void ComboBox::keyPressEvent(QKeyEvent* ev) {
 void ComboBox::layoutParts() {
   const qreal w = width();
   const qreal h = height();
-  m_bgRect->setSize(QSizeF(w, h));
-  m_label->setPosition(QPointF(12.0, 0.0));
-  m_label->setSize(QSizeF(std::max<qreal>(0.0, w - 34.0), h));
-  m_chevron->setPosition(QPointF(std::max<qreal>(0.0, w - 22.0), (h - 13.0) * 0.5));
-  m_mouseArea->setSize(QSizeF(w, h));
+  constexpr qreal padL = Tokens::Space::Md;
+  constexpr qreal gap = Tokens::Space::Xs;
+  constexpr qreal padR = Tokens::Space::Sm;
+  if (m_flat) {
+    const QFontMetricsF fm(asText(m_label)->font());
+    const qreal maxTextW = std::max<qreal>(0.0, w - (padL + gap + kComboChevronSize + padR));
+    const qreal textW = std::min(maxTextW, std::ceil(fm.horizontalAdvance(currentText())));
+    const qreal pillW = std::min(w, textW + padL + gap + kComboChevronSize + padR);
+    const qreal pillX = std::max<qreal>(0.0, w - pillW);
+    m_bgRect->setPosition(QPointF(pillX, 0.0));
+    m_bgRect->setSize(QSizeF(pillW, h));
+    m_label->setPosition(QPointF(pillX + padL, 0.0));
+    m_label->setSize(QSizeF(textW, h));
+    m_chevron->setPosition(QPointF(pillX + pillW - padR - kComboChevronSize, (h - kComboChevronSize) * 0.5));
+    m_mouseArea->setPosition(QPointF(pillX, 0.0));
+    m_mouseArea->setSize(QSizeF(pillW, h));
+  } else {
+    m_bgRect->setPosition(QPointF(0.0, 0.0));
+    m_bgRect->setSize(QSizeF(w, h));
+    m_label->setPosition(QPointF(padL, 0.0));
+    m_label->setSize(QSizeF(std::max<qreal>(0.0, w - (padL + gap + kComboChevronSize + padR)), h));
+    m_chevron->setPosition(QPointF(std::max<qreal>(0.0, w - padR - kComboChevronSize),
+                                   (h - kComboChevronSize) * 0.5));
+    m_mouseArea->setPosition(QPointF(0.0, 0.0));
+    m_mouseArea->setSize(QSizeF(w, h));
+  }
 }
 
 void ComboBox::geometryChange(const QRectF& newGeo, const QRectF& oldGeo) {
