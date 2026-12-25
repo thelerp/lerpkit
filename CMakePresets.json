@@ -1,0 +1,56 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "default",
+      "displayName": "GCC 16 Hardened Release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "LERP_ENABLE_HARDENING": "ON",
+        "LERP_ENABLE_SANITIZERS": "OFF",
+        "LERPKIT_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "asan",
+      "displayName": "GCC 16 ASan + UBSan + LSan",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-asan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "LERP_ENABLE_HARDENING": "ON",
+        "LERP_ENABLE_SANITIZERS": "ON",
+        "LERPKIT_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "clang-lifetime",
+      "displayName": "Clang 23 Polonius Lifetime Safety",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-clang",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "LERP_ENABLE_HARDENING": "ON",
+        "LERP_ENABLE_SANITIZERS": "OFF",
+        "LERPKIT_BUILD_TESTS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "default", "configurePreset": "default" },
+    { "name": "asan", "configurePreset": "asan" },
+    { "name": "clang-lifetime", "configurePreset": "clang-lifetime" }
+  ],
+  "testPresets": [
+    { "name": "default", "configurePreset": "default", "output": { "outputOnFailure": true } },
+    { "name": "asan", "configurePreset": "asan", "output": { "outputOnFailure": true } },
+    { "name": "clang-lifetime", "configurePreset": "clang-lifetime", "output": { "outputOnFailure": true } }
+  ]
+}

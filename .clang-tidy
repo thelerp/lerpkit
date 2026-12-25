@@ -1,0 +1,26 @@
+Checks: >-
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-branch-clone,
+  -bugprone-unchecked-optional-access,
+  clang-analyzer-core.*,
+  clang-analyzer-cplusplus.*,
+  -clang-analyzer-cplusplus.NewDeleteLeaks,
+  cppcoreguidelines-init-variables,
+  cppcoreguidelines-slicing,
+  cppcoreguidelines-virtual-class-destructor,
+  misc-use-after-move,
+  modernize-use-nullptr,
+  modernize-use-override,
+  modernize-use-equals-default,
+  performance-for-range-copy,
+  performance-inefficient-vector-operation,
+  performance-unnecessary-copy-initialization,
+  performance-unnecessary-value-param
+
+WarningsAsErrors: ''
+HeaderFilterRegex: '^(include|src)/.*\.(h|hpp)$'
+FormatStyle: none
