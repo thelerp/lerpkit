@@ -205,8 +205,13 @@ public:
 
     const float uB = std::clamp(static_cast<float>(bx) / static_cast<float>(patchSide), 0.0f, 0.5f);
     const float vB = std::clamp(static_cast<float>(by) / static_cast<float>(patchSide), 0.0f, 0.5f);
-    const float us[4] = {0.0f, uB, 1.0f - uB, 1.0f};
-    const float vs[4] = {0.0f, vB, 1.0f - vB, 1.0f};
+    const QRectF sub = m_tex ? m_tex->normalizedTextureSubRect() : QRectF(0.0, 0.0, 1.0, 1.0);
+    const float uMin = static_cast<float>(sub.left());
+    const float uSpan = static_cast<float>(sub.width());
+    const float vMin = static_cast<float>(sub.top());
+    const float vSpan = static_cast<float>(sub.height());
+    const float us[4] = {uMin, uMin + uB * uSpan, uMin + (1.0f - uB) * uSpan, uMin + uSpan};
+    const float vs[4] = {vMin, vMin + vB * vSpan, vMin + (1.0f - vB) * vSpan, vMin + vSpan};
 
     auto* v = geometry()->vertexDataAsTexturedPoint2D();
     int idx = 0;
@@ -327,8 +332,9 @@ QSGNode* DropShadowItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
   if (m_texDirty) {
     m_texDirty = false;
     const CachedPatch patch = getOrBuildShadowPatch(m_level, m_radius, Theme::instance().isDark());
-    std::unique_ptr<QSGTexture> tex(
-        window()->createTextureFromImage(patch.image, QQuickWindow::TextureHasAlphaChannel));
+    std::unique_ptr<QSGTexture> tex(window()->createTextureFromImage(
+        patch.image,
+        QQuickWindow::CreateTextureOptions(QQuickWindow::TextureHasAlphaChannel | QQuickWindow::TextureCanUseAtlas)));
     if (!tex) {
       delete node;
       return nullptr;
