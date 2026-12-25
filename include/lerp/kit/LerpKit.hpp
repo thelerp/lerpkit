@@ -23,7 +23,6 @@
 #include <unordered_map>
 #include <vector>
 
-class QFileSystemWatcher;
 class QTimer;
 
 namespace lerp::kit {
@@ -124,7 +123,7 @@ inline constexpr qreal MinThumb = 24.0;
 
 } // namespace Tokens
 
-// Lerp Design Tokens (Synced Live with ~/.config/lerp/theme/colors.json)
+// Lerp Design Tokens (Synced Live via org.lerp.Settings & $XDG_CACHE_HOME/lerp/theme.json)
 struct Palette {
   QColor windowBg;
   QColor sidebarBg;
@@ -172,7 +171,7 @@ public:
   void setAccent(const QColor& accent);
   void clearAccentOverride();
 
-  // Reloads ~/.config/lerp/theme/colors.json & config.json if present.
+  // Reloads $XDG_CACHE_HOME/lerp/theme.json if present.
   void reloadFromSystemConfig();
 
   [[nodiscard]] const QString& fontFamily() const noexcept { return m_fontFamily; }
@@ -190,6 +189,14 @@ public:
   void setIconTheme(const QString& theme);
   [[nodiscard]] bool reduceMotion() const noexcept { return m_reduceMotion; }
   void setReduceMotion(bool reduce);
+  [[nodiscard]] bool highContrast() const noexcept { return m_highContrast; }
+  void setHighContrast(bool enabled);
+  [[nodiscard]] bool reduceTransparency() const noexcept { return m_reduceTransparency; }
+  void setReduceTransparency(bool reduce);
+  [[nodiscard]] bool glassEnabled() const noexcept { return m_glassEnabled; }
+  [[nodiscard]] const QString& glassStyle() const noexcept { return m_glassStyle; }
+  [[nodiscard]] double glassBlurPx() const noexcept { return m_glassBlurPx; }
+  [[nodiscard]] double uiScale() const noexcept { return m_uiScale; }
   [[nodiscard]] const Palette& palette() const noexcept { return m_palette; }
   [[nodiscard]] static Palette paletteFor(bool dark, const QColor& accent = {});
   [[nodiscard]] static QColor readableOn(const QColor& bg) noexcept;
@@ -197,22 +204,33 @@ public:
 signals:
   void changed();
 
+private slots:
+  void onDBusAppearanceChanged(const QVariantMap& delta);
+
 private:
   Theme();
   void rebuildPalette();
-  void setupConfigWatcher();
+  void connectSettingsDBus();
+  void hydrateFromDaemonAsync();
+  void applyAppearanceMap(const QVariantMap& map, bool emitSignal);
 
   bool m_dark = true;
   bool m_reduceMotion = false;
+  bool m_highContrast = false;
+  bool m_reduceTransparency = false;
+  bool m_glassEnabled = true;
+  QString m_glassStyle = QStringLiteral("liquid");
+  double m_glassBlurPx = 5.0;
+  bool m_uiScaleAuto = true;
+  double m_uiScaleManual = 1.0;
+  double m_uiScale = 1.0;
   QColor m_accentOverride;
-  QString m_fontFamily = QStringLiteral("Geist");
+  QString m_fontFamily = QStringLiteral("Inter");
   QString m_serifFontFamily = QStringLiteral("Noto Serif");
-  QString m_monoFontFamily = QStringLiteral("JetBrainsMono Nerd Font");
+  QString m_monoFontFamily = QStringLiteral("JetBrains Mono");
   QString m_iconTheme;
-  QString m_colorsPath;
-  QString m_configPath;
-  QFileSystemWatcher* m_watcher = nullptr;
-  QTimer* m_reloadTimer = nullptr;
+  bool m_iconThemeExplicit = false;
+  QString m_themeCachePath;
   Palette m_palette{};
 };
 

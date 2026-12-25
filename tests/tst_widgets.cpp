@@ -1,10 +1,16 @@
 // Unit test suite exercising all LerpKit Desktop Widgets (pure C++23, zero QQmlEngine).
+#include "lerp/kit/AppSettings.hpp"
 #include "lerp/kit/LerpKit.hpp"
 
+#include <QDir>
+#include <QFile>
 #include <QGuiApplication>
+#include <QJsonDocument>
+#include <QTemporaryDir>
 #include <cassert>
 #include <cmath>
 #include <iostream>
+#include <sys/stat.h>
 
 using namespace lerp::kit;
 
@@ -339,6 +345,137 @@ int main(int argc, char* argv[]) {
     assert(!glassGrp.isGlassGroup());
   }
 
-  std::cout << "tst_widgets: ALL 32 LerpKit desktop widgets + Liquid Glass & continuous corner geometry passed!\n";
+  // 8. Theme partial-delta scale regression (uiScaleAuto + uiScale independence)
+  {
+    auto& theme = Theme::instance();
+    const auto sendDelta = [&](const QVariantMap& delta) {
+      const bool ok = QMetaObject::invokeMethod(&theme, "onDBusAppearanceChanged",
+                                                Qt::DirectConnection,
+                                                Q_ARG(QVariantMap, delta));
+      assert(ok);
+    };
+    sendDelta({{QStringLiteral("uiScaleAuto"), true}, {QStringLiteral("uiScale"), 1.5}});
+    assert(std::abs(theme.uiScale() - 1.0) < 1e-6);
+    // Turning auto off without resending uiScale must apply the remembered manual scale (1.5).
+    sendDelta({{QStringLiteral("uiScaleAuto"), false}});
+    assert(std::abs(theme.uiScale() - 1.5) < 1e-6);
+    // Turning auto back on resets effective scale to 1.0.
+    sendDelta({{QStringLiteral("uiScaleAuto"), true}});
+    assert(std::abs(theme.uiScale() - 1.0) < 1e-6);
+    // Changing manual scale while auto is enabled must NOT override auto (1.0),
+    // but must take effect once auto is disabled later.
+    sendDelta({{QStringLiteral("uiScale"), 1.25}});
+    assert(std::abs(theme.uiScale() - 1.0) < 1e-6);
+    sendDelta({{QStringLiteral("uiScaleAuto"), false}});
+    assert(std::abs(theme.uiScale() - 1.25) < 1e-6);
+    // Restore default auto state.
+    sendDelta({{QStringLiteral("uiScaleAuto"), true}, {QStringLiteral("uiScale"), 1.0}});
+    assert(std::abs(theme.uiScale() - 1.0) < 1e-6);
+
+    // High-contrast palette adjustment and iconTheme reset back to fallback.
+    const QColor normalBorder = theme.palette().border;
+    theme.setHighContrast(true);
+    assert(theme.highContrast());
+    assert(theme.palette().border.alpha() > normalBorder.alpha());
+    theme.setHighContrast(false);
+    assert(theme.palette().border == normalBorder);
+
+    sendDelta({{QStringLiteral("iconTheme"), QStringLiteral("CustomIcons")}});
+    assert(theme.iconTheme() == QStringLiteral("CustomIcons"));
+    sendDelta({{QStringLiteral("iconTheme"), QString()}});
+    assert(!theme.iconTheme().isEmpty() && theme.iconTheme() != QStringLiteral("CustomIcons"));
+  }
+
+  // 10. AppSettings: sanitizeAppId, atomic save/reload, setRoot no-op, _version > 1 protection
+  {
+    QTemporaryDir tmpDir;
+    assert(tmpDir.isValid());
+    const bool hadXdgCfg = qEnvironmentVariableIsSet("XDG_CONFIG_HOME");
+    const QByteArray prevXdgCfg = qgetenv("XDG_CONFIG_HOME");
+    qputenv("XDG_CONFIG_HOME", tmpDir.path().toUtf8());
+
+    // Path traversal & dot sanitization
+    {
+      AppSettings dots3(QStringLiteral("..."));
+      assert(dots3.appId() == QStringLiteral("app"));
+      assert(dots3.filePath() == tmpDir.path() + QStringLiteral("/lerp/apps/app/prefs.json"));
+
+      AppSettings dots4(QStringLiteral("...."));
+      assert(dots4.appId() == QStringLiteral("app"));
+
+      AppSettings wrapped(QStringLiteral("..foo.."));
+      assert(wrapped.appId() == QStringLiteral("foo"));
+
+      AppSettings trav(QStringLiteral("../../etc/passwd"));
+      assert(!trav.appId().contains(QStringLiteral("..")));
+      assert(!trav.appId().contains(QLatin1Char('/')));
+    }
+
+    // Atomic save, reload, and setRoot no-op when object omits "_version"
+    {
+      AppSettings writer(QStringLiteral("unit-test-app"));
+      writer.set(QStringLiteral("flag"), true);
+      writer.set(QStringLiteral("count"), 42);
+      writer.set(QStringLiteral("name"), QStringLiteral("lerp"));
+      assert(writer.flush());
+
+      AppSettings reader(QStringLiteral("unit-test-app"));
+      assert(!reader.hasParseError());
+      assert(reader.getBool(QStringLiteral("flag")) == true);
+      assert(reader.getInt(QStringLiteral("count")) == 42);
+      assert(reader.getString(QStringLiteral("name")) == QStringLiteral("lerp"));
+
+      struct stat stBefore{};
+      assert(::stat(QFile::encodeName(reader.filePath()).constData(), &stBefore) == 0);
+
+      QJsonObject sameNoVersion;
+      sameNoVersion.insert(QStringLiteral("flag"), true);
+      sameNoVersion.insert(QStringLiteral("count"), 42);
+      sameNoVersion.insert(QStringLiteral("name"), QStringLiteral("lerp"));
+      reader.setRoot(sameNoVersion);
+      assert(reader.flush());
+
+      struct stat stAfter{};
+      assert(::stat(QFile::encodeName(reader.filePath()).constData(), &stAfter) == 0);
+      assert(stBefore.st_ino == stAfter.st_ino);
+
+      sameNoVersion.insert(QStringLiteral("count"), 99);
+      reader.setRoot(sameNoVersion);
+      assert(reader.flush());
+
+      AppSettings reloaded(QStringLiteral("unit-test-app"));
+      assert(reloaded.getInt(QStringLiteral("count")) == 99);
+    }
+
+    // Future schema (_version > 1) read-only protection
+    {
+      const QString futureDir = tmpDir.path() + QStringLiteral("/lerp/apps/future-app");
+      assert(QDir().mkpath(futureDir));
+      const QString futurePath = futureDir + QStringLiteral("/prefs.json");
+      {
+        QFile f(futurePath);
+        assert(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(R"({"_version": 2, "futureKey": "keep"})");
+      }
+
+      AppSettings future(QStringLiteral("future-app"));
+      assert(future.hasParseError());
+      assert(future.getString(QStringLiteral("futureKey")) == QStringLiteral("keep"));
+      future.set(QStringLiteral("futureKey"), QStringLiteral("overwrite"));
+      assert(!future.flush());
+
+      QFile verify(futurePath);
+      assert(verify.open(QIODevice::ReadOnly));
+      const QJsonDocument doc = QJsonDocument::fromJson(verify.readAll());
+      assert(doc.isObject());
+      assert(doc.object().value(QStringLiteral("_version")).toInt() == 2);
+      assert(doc.object().value(QStringLiteral("futureKey")).toString() == QStringLiteral("keep"));
+    }
+
+    if (hadXdgCfg) qputenv("XDG_CONFIG_HOME", prevXdgCfg);
+    else qunsetenv("XDG_CONFIG_HOME");
+  }
+
+  std::cout << "tst_widgets: ALL 32 LerpKit desktop widgets + Liquid Glass, Theme & AppSettings passed!\n";
   return 0;
 }

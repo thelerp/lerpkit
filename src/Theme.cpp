@@ -1,18 +1,24 @@
-// LerpKit Theme Singleton, System Config Watcher & Semantic Color Palette.
+// LerpKit Theme Singleton, Read-Only D-Bus Appearance Push & Semantic Color Palette.
 #include "lerp/kit/LerpKit.hpp"
 #include "lerp/kit/Components.hpp"
 #include "IconThemeEngine.hpp"
 
 #include <QCoreApplication>
+#include <QDBusConnection>
+#include <QDBusConnectionInterface>
+#include <QDBusMessage>
+#include <QDBusPendingCall>
+#include <QDBusPendingCallWatcher>
+#include <QDBusServiceWatcher>
 #include <QDir>
 #include <QFile>
-#include <QFileInfo>
-#include <QFileSystemWatcher>
 #include <QIcon>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTextStream>
-#include <QTimer>
+
+#include <algorithm>
+#include <cmath>
 
 namespace lerp::kit {
 
@@ -39,6 +45,16 @@ QString readGtkIconThemeSetting(const QString& filePath) {
   return {};
 }
 
+QString resolveFallbackIconTheme() {
+  const QString cfgHome = qEnvironmentVariableIsSet("XDG_CONFIG_HOME")
+      ? qEnvironmentVariable("XDG_CONFIG_HOME")
+      : (QDir::homePath() + QStringLiteral("/.config"));
+  QString icon = readGtkIconThemeSetting(cfgHome + QStringLiteral("/gtk-4.0/settings.ini"));
+  if (icon.isEmpty()) icon = readGtkIconThemeSetting(cfgHome + QStringLiteral("/gtk-3.0/settings.ini"));
+  if (icon.isEmpty()) icon = QIcon::themeName().trimmed();
+  return icon.isEmpty() ? QStringLiteral("Lerp") : icon;
+}
+
 } // namespace
 
 // Theme
@@ -55,155 +71,228 @@ Theme& Theme::instance() {
 }
 
 Theme::Theme() {
-  const QString cfgHome = qEnvironmentVariableIsSet("XDG_CONFIG_HOME")
-      ? qEnvironmentVariable("XDG_CONFIG_HOME")
-      : (QDir::homePath() + QStringLiteral("/.config"));
-  m_colorsPath = cfgHome + QStringLiteral("/lerp/theme/colors.json");
-  m_configPath = cfgHome + QStringLiteral("/lerp/config.json");
+  const QString cacheHome = qEnvironmentVariableIsSet("XDG_CACHE_HOME")
+      ? qEnvironmentVariable("XDG_CACHE_HOME")
+      : (QDir::homePath() + QStringLiteral("/.cache"));
+  m_themeCachePath = cacheHome + QStringLiteral("/lerp/theme.json");
+  // Seed initial tokens from the derived theme cache, then subscribe to live D-Bus updates.
   reloadFromSystemConfig();
-  setupConfigWatcher();
+  connectSettingsDBus();
 }
 
-void Theme::setupConfigWatcher() {
-  if (m_colorsPath.isEmpty()) return;
-  m_watcher = new QFileSystemWatcher(this);
-  const QString colorsDir = QFileInfo(m_colorsPath).absolutePath();
-  const QString configDir = QFileInfo(m_configPath).absolutePath();
-  if (QDir(colorsDir).exists()) m_watcher->addPath(colorsDir);
-  if (QDir(configDir).exists() && configDir != colorsDir) m_watcher->addPath(configDir);
-  if (QFile::exists(m_colorsPath)) m_watcher->addPath(m_colorsPath);
-  if (QFile::exists(m_configPath)) m_watcher->addPath(m_configPath);
+void Theme::connectSettingsDBus() {
+  QDBusConnection bus = QDBusConnection::sessionBus();
+  if (!bus.isConnected()) return;
 
-  const QString cfgHome = qEnvironmentVariableIsSet("XDG_CONFIG_HOME")
-      ? qEnvironmentVariable("XDG_CONFIG_HOME")
-      : (QDir::homePath() + QStringLiteral("/.config"));
-  const QString gtk4Ini = cfgHome + QStringLiteral("/gtk-4.0/settings.ini");
-  const QString gtk3Ini = cfgHome + QStringLiteral("/gtk-3.0/settings.ini");
-  if (QFile::exists(gtk4Ini)) m_watcher->addPath(gtk4Ini);
-  if (QFile::exists(gtk3Ini)) m_watcher->addPath(gtk3Ini);
+  const QString svc = QStringLiteral("org.lerp.Settings");
+  const QString path = QStringLiteral("/org/lerp/Settings");
+  const QString iface = QStringLiteral("org.lerp.Settings");
 
-  m_reloadTimer = new QTimer(this);
-  m_reloadTimer->setSingleShot(true);
-  m_reloadTimer->setInterval(40);
-  connect(m_reloadTimer, &QTimer::timeout, this, [this, gtk4Ini, gtk3Ini]() {
-    if (m_watcher) {
-      if (QFile::exists(m_colorsPath) && !m_watcher->files().contains(m_colorsPath)) {
-        m_watcher->addPath(m_colorsPath);
-      }
-      if (QFile::exists(m_configPath) && !m_watcher->files().contains(m_configPath)) {
-        m_watcher->addPath(m_configPath);
-      }
-      if (QFile::exists(gtk4Ini) && !m_watcher->files().contains(gtk4Ini)) {
-        m_watcher->addPath(gtk4Ini);
-      }
-      if (QFile::exists(gtk3Ini) && !m_watcher->files().contains(gtk3Ini)) {
-        m_watcher->addPath(gtk3Ini);
-      }
-    }
-    reloadFromSystemConfig();
+  bus.connect(svc, path, iface, QStringLiteral("AppearanceChanged"),
+              this, SLOT(onDBusAppearanceChanged(QVariantMap)));
+
+  auto* watcher = new QDBusServiceWatcher(
+      svc, bus,
+      QDBusServiceWatcher::WatchForOwnerChange,
+      this);
+  connect(watcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
+          [this](const QString&, const QString& oldOwner, const QString& newOwner) {
+            if (!newOwner.isEmpty() && newOwner != oldOwner)
+              hydrateFromDaemonAsync();
+          });
+
+  if (bus.interface() && bus.interface()->isServiceRegistered(svc)) {
+    hydrateFromDaemonAsync();
+  }
+}
+
+void Theme::hydrateFromDaemonAsync() {
+  QDBusConnection bus = QDBusConnection::sessionBus();
+  if (!bus.isConnected()) return;
+
+  QDBusMessage msg = QDBusMessage::createMethodCall(
+      QStringLiteral("org.lerp.Settings"),
+      QStringLiteral("/org/lerp/Settings"),
+      QStringLiteral("org.lerp.Settings"),
+      QStringLiteral("GetTheme"));
+  auto* w = new QDBusPendingCallWatcher(bus.asyncCall(msg, 1500), this);
+  connect(w, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher* call) {
+    call->deleteLater();
+    const QDBusMessage reply = call->reply();
+    if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty())
+      return;
+    const QJsonDocument doc =
+        QJsonDocument::fromJson(reply.arguments().at(0).toString().toUtf8());
+    if (doc.isObject())
+      applyAppearanceMap(doc.object().toVariantMap(), true);
   });
-
-  auto scheduleReload = [this]() {
-    if (m_reloadTimer) m_reloadTimer->start();
-  };
-  connect(m_watcher, &QFileSystemWatcher::fileChanged, this, scheduleReload);
-  connect(m_watcher, &QFileSystemWatcher::directoryChanged, this, scheduleReload);
 }
 
-void Theme::reloadFromSystemConfig() {
+void Theme::onDBusAppearanceChanged(const QVariantMap& delta) {
+  applyAppearanceMap(delta, true);
+}
+
+void Theme::applyAppearanceMap(const QVariantMap& map, bool emitSignal) {
   bool nextDark = m_dark;
   bool nextReduceMotion = m_reduceMotion;
-  QColor nextAccent;
+  bool nextHighContrast = m_highContrast;
+  bool nextReduceTransparency = m_reduceTransparency;
+  bool nextGlassEnabled = m_glassEnabled;
+  QString nextGlassStyle = m_glassStyle;
+  double nextGlassBlurPx = m_glassBlurPx;
+  double nextUiScale = m_uiScale;
+  QColor nextAccent = m_accentOverride;
   QString nextFont = m_fontFamily;
   QString nextSerif = m_serifFontFamily;
   QString nextMono = m_monoFontFamily;
   QString nextIconTheme = m_iconTheme;
 
-  QFile f(m_colorsPath);
-  if (f.open(QIODevice::ReadOnly)) {
-    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
-    if (doc.isObject()) {
-      const QJsonObject obj = doc.object();
-      if (obj.contains(QStringLiteral("dark"))) nextDark = obj.value(QStringLiteral("dark")).toBool(true);
-      const QString acc = obj.value(QStringLiteral("accent")).toString();
-      if (!acc.isEmpty() && QColor::isValidColorName(acc)) {
-        nextAccent = QColor(acc);
-      }
-      const QString fam = obj.value(QStringLiteral("fontFamily")).toString().trimmed();
-      if (!fam.isEmpty()) nextFont = fam;
-      const QString serif = obj.value(QStringLiteral("serifFontFamily")).toString().trimmed();
-      if (!serif.isEmpty()) nextSerif = serif;
-      const QString mono = obj.value(QStringLiteral("monoFontFamily")).toString().trimmed();
-      if (!mono.isEmpty()) nextMono = mono;
-    }
-  } else {
-    nextAccent = m_accentOverride;
+  if (map.contains(QStringLiteral("dark")))
+    nextDark = map.value(QStringLiteral("dark")).toBool();
+  if (map.contains(QStringLiteral("reduceMotion")))
+    nextReduceMotion = map.value(QStringLiteral("reduceMotion")).toBool();
+  if (map.contains(QStringLiteral("highContrast")))
+    nextHighContrast = map.value(QStringLiteral("highContrast")).toBool();
+  if (map.contains(QStringLiteral("reduceTransparency")))
+    nextReduceTransparency = map.value(QStringLiteral("reduceTransparency")).toBool();
+  if (map.contains(QStringLiteral("glassEnabled")))
+    nextGlassEnabled = map.value(QStringLiteral("glassEnabled")).toBool();
+  if (map.contains(QStringLiteral("glassStyle"))) {
+    const QString st = map.value(QStringLiteral("glassStyle")).toString().trimmed();
+    if (!st.isEmpty()) nextGlassStyle = st;
   }
-
-  // Authoritative desktop appearance overrides from ~/.config/lerp/config.json ("bar"),
-  // written by Lerp Settings and Control Center so dark/light, accent, fonts, and icon pack
-  // stay 100% live-synced across every running Lerp app and standby worker.
-  QFile cf(m_configPath);
-  if (cf.open(QIODevice::ReadOnly)) {
-    const QJsonDocument doc = QJsonDocument::fromJson(cf.readAll());
-    if (doc.isObject()) {
-      const QJsonObject bar = doc.object().value(QStringLiteral("bar")).toObject();
-      if (bar.contains(QStringLiteral("darkMode"))) {
-        nextDark = bar.value(QStringLiteral("darkMode")).toBool(nextDark);
-      } else {
-        const QString mode = bar.value(QStringLiteral("appearanceMode")).toString().trimmed();
-        if (mode == QLatin1String("light")) nextDark = false;
-        else if (mode == QLatin1String("dark")) nextDark = true;
-      }
-      if (bar.contains(QStringLiteral("accent"))) {
-        const QString acc = bar.value(QStringLiteral("accent")).toString().trimmed();
-        const bool isLegacyMacBlue = (acc.compare(QStringLiteral("#0a84ff"), Qt::CaseInsensitive) == 0);
-        if (!acc.isEmpty() && !isLegacyMacBlue && QColor::isValidColorName(acc)) {
-          nextAccent = QColor(acc);
-        } else {
-          nextAccent = QColor();
-        }
-      }
-      const QString fam = bar.value(QStringLiteral("fontFamily")).toString().trimmed();
-      if (!fam.isEmpty()) nextFont = fam;
-      const QString serif = bar.value(QStringLiteral("serifFontFamily")).toString().trimmed();
-      if (!serif.isEmpty()) nextSerif = serif;
-      const QString mono = bar.value(QStringLiteral("monoFontFamily")).toString().trimmed();
-      if (!mono.isEmpty()) nextMono = mono;
-      const QString icTheme = bar.value(QStringLiteral("iconTheme")).toString().trimmed();
-      if (!icTheme.isEmpty()) nextIconTheme = icTheme;
-      if (bar.contains(QStringLiteral("reduceMotion"))) {
-        nextReduceMotion = bar.value(QStringLiteral("reduceMotion")).toBool(false);
-      }
+  if (map.contains(QStringLiteral("glassBlurPx")))
+    nextGlassBlurPx = map.value(QStringLiteral("glassBlurPx")).toDouble();
+  bool nextUiScaleAuto = m_uiScaleAuto;
+  double nextUiScaleManual = m_uiScaleManual;
+  if (map.contains(QStringLiteral("uiScaleAuto")))
+    nextUiScaleAuto = map.value(QStringLiteral("uiScaleAuto")).toBool();
+  if (map.contains(QStringLiteral("uiScale"))) {
+    const double sc = map.value(QStringLiteral("uiScale")).toDouble();
+    if (sc >= 0.5 && sc <= 2.0) nextUiScaleManual = sc;
+  }
+  nextUiScale = nextUiScaleAuto ? 1.0 : nextUiScaleManual;
+  if (map.contains(QStringLiteral("accent"))) {
+    const QString acc = map.value(QStringLiteral("accent")).toString().trimmed();
+    if (!acc.isEmpty() && QColor::isValidColorName(acc))
+      nextAccent = QColor(acc);
+    else
+      nextAccent = QColor();
+  }
+  if (map.contains(QStringLiteral("fontSans"))) {
+    const QString fam = map.value(QStringLiteral("fontSans")).toString().trimmed();
+    if (!fam.isEmpty()) nextFont = fam;
+  }
+  if (map.contains(QStringLiteral("fontSerif"))) {
+    const QString serif = map.value(QStringLiteral("fontSerif")).toString().trimmed();
+    if (!serif.isEmpty()) nextSerif = serif;
+  }
+  if (map.contains(QStringLiteral("fontMono"))) {
+    const QString mono = map.value(QStringLiteral("fontMono")).toString().trimmed();
+    if (!mono.isEmpty()) nextMono = mono;
+  }
+  bool nextIconThemeExplicit = m_iconThemeExplicit;
+  if (map.contains(QStringLiteral("iconTheme"))) {
+    const QString incoming = map.value(QStringLiteral("iconTheme")).toString().trimmed();
+    if (!incoming.isEmpty()) {
+      nextIconTheme = incoming;
+      nextIconThemeExplicit = true;
+    } else if (m_iconThemeExplicit || nextIconTheme.isEmpty()) {
+      // Reset from an explicit override (or unset state) back to system/GTK default.
+      nextIconTheme = resolveFallbackIconTheme();
+      nextIconThemeExplicit = false;
     }
   }
-
   if (nextIconTheme.isEmpty()) {
-    const QString cfgHome = qEnvironmentVariableIsSet("XDG_CONFIG_HOME")
-        ? qEnvironmentVariable("XDG_CONFIG_HOME")
-        : (QDir::homePath() + QStringLiteral("/.config"));
-    nextIconTheme = readGtkIconThemeSetting(cfgHome + QStringLiteral("/gtk-4.0/settings.ini"));
-    if (nextIconTheme.isEmpty()) nextIconTheme = readGtkIconThemeSetting(cfgHome + QStringLiteral("/gtk-3.0/settings.ini"));
-    if (nextIconTheme.isEmpty()) nextIconTheme = QIcon::themeName().trimmed();
-    if (nextIconTheme.isEmpty()) nextIconTheme = QStringLiteral("Lerp");
+    nextIconTheme = resolveFallbackIconTheme();
   }
 
   const bool iconThemeChanged = (nextIconTheme != m_iconTheme);
-  const bool changedNow = (nextDark != m_dark || nextReduceMotion != m_reduceMotion ||
-                           nextAccent != m_accentOverride ||
-                           nextFont != m_fontFamily || nextSerif != m_serifFontFamily ||
-                           nextMono != m_monoFontFamily || iconThemeChanged ||
-                           !m_palette.windowBg.isValid());
+  const bool changedNow =
+      (nextDark != m_dark || nextReduceMotion != m_reduceMotion
+       || nextHighContrast != m_highContrast
+       || nextReduceTransparency != m_reduceTransparency
+       || nextGlassEnabled != m_glassEnabled || nextGlassStyle != m_glassStyle
+       || std::abs(nextGlassBlurPx - m_glassBlurPx) > 1e-3
+       || std::abs(nextUiScale - m_uiScale) > 1e-3
+       || nextAccent != m_accentOverride || nextFont != m_fontFamily
+       || nextSerif != m_serifFontFamily || nextMono != m_monoFontFamily
+       || iconThemeChanged || !m_palette.windowBg.isValid());
+
   m_dark = nextDark;
   m_reduceMotion = nextReduceMotion;
+  m_highContrast = nextHighContrast;
+  m_reduceTransparency = nextReduceTransparency;
+  m_glassEnabled = nextGlassEnabled;
+  m_glassStyle = nextGlassStyle;
+  m_glassBlurPx = nextGlassBlurPx;
+  m_uiScaleAuto = nextUiScaleAuto;
+  m_uiScaleManual = nextUiScaleManual;
+  m_uiScale = nextUiScale;
   m_accentOverride = nextAccent;
   m_fontFamily = nextFont;
   m_serifFontFamily = nextSerif;
   m_monoFontFamily = nextMono;
   m_iconTheme = nextIconTheme;
+  m_iconThemeExplicit = nextIconThemeExplicit;
   if (iconThemeChanged) invalidateIconThemeCache();
   rebuildPalette();
-  if (changedNow) emit changed();
+  if (changedNow && emitSignal) emit changed();
+}
+
+void Theme::reloadFromSystemConfig() {
+  // Prefer the derived $XDG_CACHE_HOME/lerp/theme.json cache (Landlock-safe).
+  QFile cf(m_themeCachePath);
+  if (cf.open(QIODevice::ReadOnly)) {
+    const QJsonDocument doc = QJsonDocument::fromJson(cf.read(256 * 1024));
+    if (doc.isObject()) {
+      applyAppearanceMap(doc.object().toVariantMap(), true);
+      return;
+    }
+  }
+
+  // Fallback for pre-daemon cold boot: translate config.json into an appearance map.
+  QVariantMap map;
+  const QString cfgHome = qEnvironmentVariableIsSet("XDG_CONFIG_HOME")
+      ? qEnvironmentVariable("XDG_CONFIG_HOME")
+      : (QDir::homePath() + QStringLiteral("/.config"));
+  QFile af(cfgHome + QStringLiteral("/lerp/config.json"));
+  if (af.open(QIODevice::ReadOnly)) {
+    const QJsonDocument doc = QJsonDocument::fromJson(af.read(256 * 1024));
+    if (doc.isObject()) {
+      const QJsonObject app = doc.object().value(QStringLiteral("appearance")).toObject();
+      const QJsonObject glass = doc.object().value(QStringLiteral("glass")).toObject();
+      if (app.contains(QStringLiteral("darkMode")))
+        map.insert(QStringLiteral("dark"), app.value(QStringLiteral("darkMode")).toBool(true));
+      map.insert(QStringLiteral("accent"), app.value(QStringLiteral("accent")).toString());
+      if (const QString fam = app.value(QStringLiteral("fontFamily")).toString().trimmed(); !fam.isEmpty())
+        map.insert(QStringLiteral("fontSans"), fam);
+      if (const QString serif = app.value(QStringLiteral("serifFontFamily")).toString().trimmed(); !serif.isEmpty())
+        map.insert(QStringLiteral("fontSerif"), serif);
+      if (const QString mono = app.value(QStringLiteral("monoFontFamily")).toString().trimmed(); !mono.isEmpty())
+        map.insert(QStringLiteral("fontMono"), mono);
+      if (app.contains(QStringLiteral("iconTheme")))
+        map.insert(QStringLiteral("iconTheme"), app.value(QStringLiteral("iconTheme")).toString());
+      if (app.contains(QStringLiteral("reduceMotion")))
+        map.insert(QStringLiteral("reduceMotion"), app.value(QStringLiteral("reduceMotion")).toBool());
+      if (app.contains(QStringLiteral("highContrast")))
+        map.insert(QStringLiteral("highContrast"), app.value(QStringLiteral("highContrast")).toBool());
+      if (app.contains(QStringLiteral("uiScaleAuto")))
+        map.insert(QStringLiteral("uiScaleAuto"), app.value(QStringLiteral("uiScaleAuto")).toBool(true));
+      if (app.contains(QStringLiteral("uiScaleManual")))
+        map.insert(QStringLiteral("uiScale"), app.value(QStringLiteral("uiScaleManual")).toDouble(1.0));
+
+      if (!glass.isEmpty()) {
+        map.insert(QStringLiteral("glassEnabled"), glass.value(QStringLiteral("enabled")).toBool(true));
+        map.insert(QStringLiteral("reduceTransparency"), glass.value(QStringLiteral("reduceTransparency")).toBool(false));
+        if (const QString st = glass.value(QStringLiteral("style")).toString().trimmed(); !st.isEmpty())
+          map.insert(QStringLiteral("glassStyle"), st);
+        map.insert(QStringLiteral("glassBlurPx"), glass.value(QStringLiteral("blur")).toDouble(5.0));
+      }
+    }
+  }
+
+  applyAppearanceMap(map, true);
 }
 
 void Theme::setFontFamily(const QString& family) {
@@ -253,6 +342,7 @@ void Theme::setIconTheme(const QString& theme) {
   const QString trimmed = theme.trimmed();
   if (trimmed.isEmpty() || m_iconTheme == trimmed) return;
   m_iconTheme = trimmed;
+  m_iconThemeExplicit = true;
   invalidateIconThemeCache();
   emit changed();
 }
@@ -260,6 +350,19 @@ void Theme::setIconTheme(const QString& theme) {
 void Theme::setReduceMotion(bool reduce) {
   if (m_reduceMotion == reduce) return;
   m_reduceMotion = reduce;
+  emit changed();
+}
+
+void Theme::setHighContrast(bool enabled) {
+  if (m_highContrast == enabled) return;
+  m_highContrast = enabled;
+  rebuildPalette();
+  emit changed();
+}
+
+void Theme::setReduceTransparency(bool reduce) {
+  if (m_reduceTransparency == reduce) return;
+  m_reduceTransparency = reduce;
   emit changed();
 }
 
@@ -371,6 +474,24 @@ Palette Theme::paletteFor(bool dark, const QColor& accent) {
 
 void Theme::rebuildPalette() {
   m_palette = paletteFor(m_dark, m_accentOverride);
+  if (m_highContrast) {
+    if (m_dark) {
+      m_palette.text = QColor("#FFFFFF");
+      m_palette.textSecondary = QColor("#EDEDED");
+      m_palette.textMuted = QColor("#C7C7C7");
+      m_palette.textSubtle = QColor("#9E9E9E");
+      m_palette.border = QColor(255, 255, 255, 72);
+      m_palette.borderStrong = QColor(255, 255, 255, 118);
+    } else {
+      m_palette.text = QColor("#000000");
+      m_palette.textSecondary = QColor("#1F1F1F");
+      m_palette.textMuted = QColor("#4A4A4A");
+      m_palette.textSubtle = QColor("#666666");
+      m_palette.border = QColor(0, 0, 0, 68);
+      m_palette.borderStrong = QColor(0, 0, 0, 112);
+    }
+    m_palette.focusRing = m_palette.accent;
+  }
 }
 
 QColor resolveColor(ColorRole role) {
