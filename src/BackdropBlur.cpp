@@ -125,7 +125,6 @@ struct SampledShape {
 
 struct SampledFrame {
   std::vector<SampledShape> shapes;
-  bool hasActiveShape = false;
   quint32 variant = LERP_BLUR_SURFACE_V1_VARIANT_DEFAULT;
   double strength = 1.0;
   double blendPrimaryK = 0.0;
@@ -319,7 +318,6 @@ private:
         break;
       if (!shape || !shape->active())
         continue;
-      out.hasActiveShape = true;
 
       const double w = shape->width();
       const double h = shape->height();
@@ -416,13 +414,15 @@ private:
     if (!surf)
       return;
 
-    const SampledFrame frame = sampleLocked();
-    if (!frame.hasActiveShape) {
-      // Release the controller when all shapes are inactive so the compositor can fall back to key-color blur.
+    if (m_shapes.isEmpty()) {
       resetBlurSurfaceLocked();
       return;
     }
-    // Keep MODE_SHAPES bound even with zero visible shapes so the compositor skips key-color scanning.
+
+    // Keep MODE_SHAPES bound even when all shapes are currently inactive or hidden
+    // (0 shapes) so the compositor disables blur cleanly instead of falling back to
+    // legacy blur_input_region / alpha-mask scanning on layer surfaces like lerp-dock.
+    const SampledFrame frame = sampleLocked();
 
     if (surf != m_boundSurface) {
       if (m_blurSurface) {
