@@ -1,4 +1,4 @@
-// LerpKit FlexItem: Coalesced O(N) Polish Layout, Surface Styling, DnD & Glass Backdrop.
+#include "lerp/kit/Layout.hpp"
 #include "lerp/kit/LerpKit.hpp"
 #include "MotionAndShadow.hpp"
 #include "PrivateHelpers.hpp"
@@ -16,14 +16,11 @@
 #include <QImage>
 #include <QLineF>
 #include <QMimeData>
-#include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
 #include <QStyleHints>
 #include <QUrl>
-
-#include <QtQuick/private/qquickevents_p_p.h>
 
 #include <algorithm>
 #include <cmath>
@@ -32,12 +29,25 @@ namespace lerp::kit {
 
 using detail::asCRect;
 using detail::asMouse;
+using detail::disconnectLayoutConns;
+using detail::isChildExplicitlyVisible;
 
-// FlexItem (Coalesced O(N) polish-based layout + safe child lifetime)
 FlexItem::FlexItem(FlexDirection dir, QQuickItem* parent)
-    : QQuickItem(parent)
+    : LayoutContainerBase(parent)
     , m_dir(dir) {
   connect(&Theme::instance(), &Theme::changed, this, [this]() { syncBackgroundTheme(false); });
+}
+
+FlexItem::~FlexItem() {
+  detail::disconnectAllLayoutEntries(m_entries);
+}
+
+void FlexItem::setDirection(FlexDirection dir) {
+  if (m_dir == dir) {
+    return;
+  }
+  m_dir = dir;
+  markLayoutDirty();
 }
 
 void FlexItem::ensureBgRect() {
@@ -131,7 +141,7 @@ static QPixmap buildDragBadgePixmap(const DragPayload& payload, qreal dpr) {
 
 void FlexItem::ensureClickArea() {
   if (!m_clickArea) {
-    auto* ma = new QQuickMouseArea(this);
+    auto* ma = new detail::PointerArea(this);
     ma->setZ(-5);
     ma->setHoverEnabled(true);
     ma->setAcceptedButtons(Qt::LeftButton | Qt::RightButton | Qt::MiddleButton);
@@ -139,32 +149,32 @@ void FlexItem::ensureClickArea() {
     if (width() > 0 || height() > 0) {
       ma->setSize(QSizeF(width(), height()));
     }
-    connect(ma, &QQuickMouseArea::hoveredChanged, this, [this]() {
+    connect(ma, &detail::PointerArea::hoveredChanged, this, [this]() {
       m_hovered = asMouse(m_clickArea)->hovered();
       if (!m_hovered && m_glassBg) {
         m_glassBg->setPointerPosition(QPointF(), false);
       }
       syncBackgroundTheme(true);
     });
-    connect(ma, &QQuickMouseArea::pressed, this, [this](QQuickMouseEvent* ev) {
+    connect(ma, &detail::PointerArea::pressed, this, [this](QPointF pos, Qt::MouseButton btn, Qt::KeyboardModifiers) {
       m_draggedThisPress = false;
-      if (ev && ev->button() == Qt::LeftButton && m_onDragStart) {
+      if (btn == Qt::LeftButton && m_onDragStart) {
         m_dragPressActive = true;
-        m_dragPressPos = QPointF(ev->x(), ev->y());
+        m_dragPressPos = pos;
       } else {
         m_dragPressActive = false;
       }
     });
-    connect(ma, &QQuickMouseArea::positionChanged, this, [this](QQuickMouseEvent* ev) {
-      if (ev && m_glassBg && m_glassStyle != GlassStyle::None) {
-        m_glassBg->setPointerPosition(QPointF(ev->x(), ev->y()), m_hovered);
+    connect(ma, &detail::PointerArea::positionChanged, this, [this](QPointF pos, Qt::MouseButtons buttons, Qt::KeyboardModifiers) {
+      if (m_glassBg && m_glassStyle != GlassStyle::None) {
+        m_glassBg->setPointerPosition(pos, m_hovered);
       }
-      if (!m_dragPressActive || !m_onDragStart || !ev) return;
-      if (!(ev->buttons() & Qt::LeftButton)) {
+      if (!m_dragPressActive || !m_onDragStart) return;
+      if (!(buttons & Qt::LeftButton)) {
         m_dragPressActive = false;
         return;
       }
-      const qreal dist = QLineF(m_dragPressPos, QPointF(ev->x(), ev->y())).length();
+      const qreal dist = QLineF(m_dragPressPos, pos).length();
       const qreal thresh = std::max<qreal>(8.0, QGuiApplication::styleHints()
                                                     ? static_cast<qreal>(QGuiApplication::styleHints()->startDragDistance())
                                                     : 10.0);
@@ -193,47 +203,45 @@ void FlexItem::ensureClickArea() {
       QObject* dragSrc = window() ? static_cast<QObject*>(window()) : static_cast<QObject*>(this);
       auto* drag = new QDrag(dragSrc);
       drag->setMimeData(mime);
-      const qreal dpr = window() ? window()->effectiveDevicePixelRatio() : 1.0;
+      const qreal dpr = detail::itemDpr(this);
       const QPixmap badge = buildDragBadgePixmap(payload, dpr);
       drag->setPixmap(badge);
       drag->setHotSpot(QPoint(16, 18));
 
       const Qt::DropActions supported = payload.allowMove ? (Qt::CopyAction | Qt::MoveAction) : Qt::CopyAction;
       const Qt::DropAction res = drag->exec(supported, Qt::CopyAction);
-      if (selfGuard) {
-        selfGuard->m_hovered = false;
-        selfGuard->syncBackgroundTheme();
-        if (selfGuard->m_onDragFinished) selfGuard->m_onDragFinished(res);
+      if (auto* s = selfGuard.data()) {
+        s->m_hovered = false;
+        s->syncBackgroundTheme();
+        if (auto* s2 = selfGuard.data(); s2 && s2->m_onDragFinished) s2->m_onDragFinished(res);
       }
     });
-    connect(ma, &QQuickMouseArea::released, this, [this](QQuickMouseEvent*) {
+    connect(ma, &detail::PointerArea::released, this, [this](QPointF, Qt::MouseButton, Qt::KeyboardModifiers) {
       m_dragPressActive = false;
     });
-    connect(ma, &QQuickMouseArea::canceled, this, [this]() {
+    connect(ma, &detail::PointerArea::canceled, this, [this]() {
       m_dragPressActive = false;
     });
-    connect(ma, &QQuickMouseArea::clicked, this, [this](QQuickMouseEvent* ev) {
+    connect(ma, &detail::PointerArea::clicked, this, [this](QPointF pos, Qt::MouseButton btn, Qt::KeyboardModifiers mods) {
       if (m_draggedThisPress) {
         m_draggedThisPress = false;
         return;
       }
-      if (ev && ev->button() == Qt::RightButton) {
+      if (btn == Qt::RightButton) {
         if (m_onContextMenu) {
-          m_onContextMenu(mapToScene(QPointF(ev->x(), ev->y())));
+          m_onContextMenu(mapToScene(pos));
         }
         return;
       }
       if (m_onClickEx) {
-        const Qt::KeyboardModifiers mods = ev ? static_cast<Qt::KeyboardModifiers>(ev->modifiers()) : Qt::NoModifier;
-        const Qt::MouseButton btn = ev ? static_cast<Qt::MouseButton>(ev->button()) : Qt::LeftButton;
         m_onClickEx(mods, btn);
         return;
       }
-      if (ev && ev->button() == Qt::MiddleButton) return;
+      if (btn == Qt::MiddleButton) return;
       if (m_onClick) m_onClick();
     });
-    connect(ma, &QQuickMouseArea::doubleClicked, this, [this](QQuickMouseEvent* ev) {
-      if (ev && ev->button() == Qt::LeftButton && m_onDoubleClick) m_onDoubleClick();
+    connect(ma, &detail::PointerArea::doubleClicked, this, [this](QPointF, Qt::MouseButton btn, Qt::KeyboardModifiers) {
+      if (btn == Qt::LeftButton && m_onDoubleClick) m_onDoubleClick();
     });
     m_clickArea = ma;
   }
@@ -242,15 +250,6 @@ void FlexItem::ensureClickArea() {
 void FlexItem::setSpacing(qreal gap) {
   if (qFuzzyCompare(m_gap, gap)) return;
   m_gap = gap;
-  markLayoutDirty();
-}
-
-void FlexItem::setPadding(qreal all) { setPadding(all, all); }
-
-void FlexItem::setPadding(qreal vertical, qreal horizontal) {
-  if (qFuzzyCompare(m_padV, vertical) && qFuzzyCompare(m_padH, horizontal)) return;
-  m_padV = vertical;
-  m_padH = horizontal;
   markLayoutDirty();
 }
 
@@ -640,29 +639,8 @@ void FlexItem::syncBackgroundTheme(bool animate) {
   }
 }
 
-void FlexItem::setMinHeight(qreal h) {
-  if (qFuzzyCompare(m_minHeight, h)) return;
-  m_minHeight = h;
-  markLayoutDirty();
-}
-
-void FlexItem::setFixedWidth(qreal w) {
-  if (qFuzzyCompare(m_fixedWidth, w)) return;
-  m_fixedWidth = w;
-  setImplicitWidth(w);
-  setWidth(w);
-  markLayoutDirty();
-}
-
-void FlexItem::setFixedHeight(qreal h) {
-  if (qFuzzyCompare(m_fixedHeight, h)) return;
-  m_fixedHeight = h;
-  setImplicitHeight(h);
-  setHeight(h);
-  markLayoutDirty();
-}
-
 void FlexItem::setVisibleInLayout(bool vis) {
+  detail::setExplicitVisibleHint(this, vis);
   setVisible(vis);
   markLayoutDirty();
 }
@@ -676,43 +654,34 @@ void FlexItem::addChild(QQuickItem* child, qreal flexGrow) {
       return;
     }
   }
-  child->setParent(this);      // QObject ownership -> zero widget tree leaks!
-  child->setParentItem(this);  // QQuickItem visual parent
-  m_entries.push_back(Entry{child, flexGrow});
+  Entry entry;
+  entry.grow = flexGrow;
+  detail::attachLayoutEntry(this, entry, child, [this]() {
+    if (!m_inArrange) markLayoutDirty();
+  });
+  m_entries.push_back(std::move(entry));
   markLayoutDirty();
+}
+
+void FlexItem::addChild(QQuickItem* child, qreal flexGrow, FlexAlign alignSelf) {
+  if (!child) return;
+  addChild(child, flexGrow);
+  for (Entry& e : m_entries) {
+    if (e.item == child) {
+      e.hasAlignSelf = true;
+      e.alignSelf = alignSelf;
+      markLayoutDirty();
+      return;
+    }
+  }
 }
 
 void FlexItem::removeChild(QQuickItem* child) {
-  if (!child) return;
-  auto it = std::remove_if(m_entries.begin(), m_entries.end(),
-                           [child](const Entry& e) { return e.item == child; });
-  if (it != m_entries.end()) {
-    m_entries.erase(it, m_entries.end());
-    child->setParentItem(nullptr);
-    if (child->parent() == this) child->setParent(nullptr);
-    markLayoutDirty();
-  }
+  detail::removeLayoutEntry(this, m_entries, child);
 }
 
 void FlexItem::clearChildren() {
-  auto copy = std::move(m_entries);
-  m_entries.clear();
-  for (const Entry& e : copy) {
-    if (e.item) {
-      e.item->setVisible(false);
-      e.item->setParentItem(nullptr);
-      e.item->deleteLater();
-    }
-  }
-  markLayoutDirty();
-}
-
-void FlexItem::markLayoutDirty() {
-  m_layoutDirty = true;
-  polish();
-  if (auto* p = qobject_cast<FlexItem*>(parentItem())) {
-    if (!p->m_layoutDirty) p->markLayoutDirty();
-  }
+  detail::clearLayoutEntries(this, m_entries);
 }
 
 void FlexItem::measureSubtree() {
@@ -721,9 +690,11 @@ void FlexItem::measureSubtree() {
   int visibleCount = 0;
 
   for (const Entry& e : m_entries) {
-    if (!e.item || !e.item->isVisible()) continue;
+    if (!isChildExplicitlyVisible(this, e.item)) continue;
     if (auto* sub = qobject_cast<FlexItem*>(e.item)) {
       if (sub->m_layoutDirty) sub->measureSubtree();
+    } else if (auto* subC = qobject_cast<LayoutContainerBase*>(e.item)) {
+      subC->relayout(false);
     }
     const qreal w = e.item->implicitWidth() > 0 ? e.item->implicitWidth() : (e.grow > 0.0 && m_dir == FlexDirection::Row ? 0.0 : e.item->width());
     const qreal h = e.item->implicitHeight() > 0 ? e.item->implicitHeight() : (e.grow > 0.0 && m_dir == FlexDirection::Column ? 0.0 : e.item->height());
@@ -738,12 +709,14 @@ void FlexItem::measureSubtree() {
   }
   if (visibleCount > 1) mainSum += m_gap * (visibleCount - 1);
 
+  const qreal padH = m_padLeft + m_padRight;
+  const qreal padV = m_padTop + m_padBottom;
   if (m_dir == FlexDirection::Column) {
-    setImplicitWidth(m_fixedWidth > 0 ? m_fixedWidth : (crossMax + m_padH * 2.0));
-    setImplicitHeight(m_fixedHeight > 0 ? m_fixedHeight : std::max(m_minHeight, mainSum + m_padV * 2.0));
+    setImplicitWidth(m_fixedWidth > 0 ? m_fixedWidth : std::max(m_minWidth, crossMax + padH));
+    setImplicitHeight(m_fixedHeight > 0 ? m_fixedHeight : std::max(m_minHeight, mainSum + padV));
   } else {
-    setImplicitWidth(m_fixedWidth > 0 ? m_fixedWidth : (mainSum + m_padH * 2.0));
-    setImplicitHeight(m_fixedHeight > 0 ? m_fixedHeight : std::max(m_minHeight, crossMax + m_padV * 2.0));
+    setImplicitWidth(m_fixedWidth > 0 ? m_fixedWidth : std::max(m_minWidth, mainSum + padH));
+    setImplicitHeight(m_fixedHeight > 0 ? m_fixedHeight : std::max(m_minHeight, crossMax + padV));
   }
 }
 
@@ -770,19 +743,19 @@ void FlexItem::arrangeSubtree() {
     m_clickArea->setHeight(height());
   }
 
-  const qreal availW = std::max<qreal>(0.0, width() - m_padH * 2.0);
-  const qreal availH = std::max<qreal>(0.0, height() - m_padV * 2.0);
+  const qreal availW = std::max<qreal>(0.0, width() - m_padLeft - m_padRight);
+  const qreal availH = std::max<qreal>(0.0, height() - m_padTop - m_padBottom);
   const bool isCol = (m_dir == FlexDirection::Column);
   const qreal mainAvail = isCol ? availH : availW;
   const qreal crossAvail = isCol ? availW : availH;
 
-  std::vector<Entry> vis;
+  std::vector<const Entry*> vis;
   vis.reserve(m_entries.size());
   qreal fixedMain = 0.0;
   qreal totalGrow = 0.0;
   for (const Entry& e : m_entries) {
-    if (!e.item || !e.item->isVisible()) continue;
-    vis.push_back(e);
+    if (!isChildExplicitlyVisible(this, e.item)) continue;
+    vis.push_back(&e);
     if (e.grow > 0.0) {
       totalGrow += e.grow;
     } else {
@@ -796,7 +769,7 @@ void FlexItem::arrangeSubtree() {
   const qreal totalGap = vis.size() > 1 ? m_gap * static_cast<qreal>(vis.size() - 1) : 0.0;
   const qreal freeMain = std::max<qreal>(0.0, mainAvail - fixedMain - totalGap);
 
-  qreal cursor = isCol ? m_padV : m_padH;
+  qreal cursor = isCol ? m_padTop : m_padLeft;
   if (totalGrow <= 0.0 && freeMain > 0.0) {
     if (m_justify == FlexJustify::Center) cursor += freeMain * 0.5;
     else if (m_justify == FlexJustify::End) cursor += freeMain;
@@ -806,7 +779,10 @@ void FlexItem::arrangeSubtree() {
           ? (freeMain / static_cast<qreal>(vis.size() - 1))
           : 0.0;
 
-  for (const Entry& e : vis) {
+  const qreal dpr = detail::itemDpr(this);
+  for (const Entry* ep : vis) {
+    const Entry& e = *ep;
+    const FlexAlign effAlign = e.hasAlignSelf ? e.alignSelf : m_align;
     const qreal baseMain = isCol
         ? (e.item->implicitHeight() > 0 ? e.item->implicitHeight() : e.item->height())
         : (e.item->implicitWidth() > 0 ? e.item->implicitWidth() : e.item->width());
@@ -815,28 +791,21 @@ void FlexItem::arrangeSubtree() {
         : (e.item->implicitHeight() > 0 ? e.item->implicitHeight() : e.item->height());
 
     const qreal childMain = (e.grow > 0.0 && totalGrow > 0.0) ? (freeMain * (e.grow / totalGrow)) : baseMain;
-    qreal childCross = (m_align == FlexAlign::Stretch) ? crossAvail : baseCross;
-    if (m_align == FlexAlign::Stretch) {
+    qreal childCross = (effAlign == FlexAlign::Stretch) ? crossAvail : baseCross;
+    if (effAlign == FlexAlign::Stretch) {
       if (auto* subFlex = qobject_cast<FlexItem*>(e.item)) {
         const qreal fixedCross = isCol ? subFlex->fixedWidth() : subFlex->fixedHeight();
         if (fixedCross > 0.0) childCross = fixedCross;
       }
     }
 
-    const qreal dpr = (window() && window()->effectiveDevicePixelRatio() > 0.0)
-        ? window()->effectiveDevicePixelRatio()
-        : 1.0;
-    auto snapPhys = [dpr](qreal v) noexcept -> qreal {
-      return std::round(v * dpr) / dpr;
-    };
-
-    qreal crossPos = isCol ? m_padH : m_padV;
-    if (m_align == FlexAlign::Center) crossPos += (crossAvail - childCross) * 0.5;
-    else if (m_align == FlexAlign::End) crossPos += (crossAvail - childCross);
-    crossPos = snapPhys(crossPos);
-    const qreal snappedCursor = snapPhys(cursor);
-    const qreal snappedMain = snapPhys(cursor + childMain) - snappedCursor;
-    const qreal snappedCross = snapPhys(crossPos + childCross) - crossPos;
+    qreal crossPos = isCol ? m_padLeft : m_padTop;
+    if (effAlign == FlexAlign::Center) crossPos += (crossAvail - childCross) * 0.5;
+    else if (effAlign == FlexAlign::End) crossPos += (crossAvail - childCross);
+    crossPos = detail::snapToDprScale(crossPos, dpr);
+    const qreal snappedCursor = detail::snapToDprScale(cursor, dpr);
+    const qreal snappedMain = detail::snapToDprScale(cursor + childMain, dpr) - snappedCursor;
+    const qreal snappedCross = detail::snapToDprScale(crossPos + childCross, dpr) - crossPos;
 
     if (isCol) {
       e.item->setPosition(QPointF(crossPos, snappedCursor));
@@ -847,6 +816,8 @@ void FlexItem::arrangeSubtree() {
     }
     if (auto* sub = qobject_cast<FlexItem*>(e.item)) {
       sub->arrangeSubtree();
+    } else if (auto* subC = qobject_cast<LayoutContainerBase*>(e.item)) {
+      subC->relayout(true);
     }
     cursor += childMain + m_gap + extraBetween;
   }
@@ -857,6 +828,7 @@ void FlexItem::arrangeSubtree() {
 void FlexItem::relayout(bool force) {
   if (!force && !m_layoutDirty) return;
   measureSubtree();
+  syncAutoSize();
   arrangeSubtree();
 }
 
@@ -875,20 +847,8 @@ void FlexItem::geometryChange(const QRectF& newGeo, const QRectF& oldGeo) {
   }
 }
 
-void FlexItem::itemChange(ItemChange change, const ItemChangeData& value) {
-  QQuickItem::itemChange(change, value);
-  if (change == ItemDevicePixelRatioHasChanged || change == ItemSceneChange) {
-    markLayoutDirty();
-  }
-  if (change == ItemChildRemovedChange && value.item) {
-    // Prevent dangling pointers if a child is deleted or reparented directly.
-    auto it = std::remove_if(m_entries.begin(), m_entries.end(),
-                             [dead = value.item](const Entry& e) { return e.item == dead; });
-    if (it != m_entries.end()) {
-      m_entries.erase(it, m_entries.end());
-      markLayoutDirty();
-    }
-  }
+void FlexItem::onChildItemRemoved(QQuickItem* child) {
+  detail::handleLayoutChildRemoved(this, m_entries, child);
 }
 
 
