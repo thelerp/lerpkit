@@ -52,6 +52,9 @@ Window::Window(const WindowConfig& cfg)
   const bool initOpaque = !cfg.layerShell.enabled && initBg.alpha() == 255;
   if (initOpaque) {
     QSurfaceFormat fmt = format();
+    if (fmt.redBufferSize() < 8) fmt.setRedBufferSize(8);
+    if (fmt.greenBufferSize() < 8) fmt.setGreenBufferSize(8);
+    if (fmt.blueBufferSize() < 8) fmt.setBlueBufferSize(8);
     fmt.setAlphaBufferSize(0);
     setFormat(fmt);
   }
@@ -501,6 +504,11 @@ void configureProcessDefaults() {
   if (const int msaa = qEnvironmentVariableIntValue("LERPKIT_MSAA"); msaa > 0) {
     fmt.setSamples(msaa);
   }
+  // Explicitly request >=8 bits per RGB channel so EGL on Wayland never
+  // falls back to 16-bit RGB565 (5/6/5) when selecting configs.
+  if (fmt.redBufferSize() < 8) fmt.setRedBufferSize(8);
+  if (fmt.greenBufferSize() < 8) fmt.setGreenBufferSize(8);
+  if (fmt.blueBufferSize() < 8) fmt.setBlueBufferSize(8);
   if (fmt.alphaBufferSize() < 8) fmt.setAlphaBufferSize(8);
   QSurfaceFormat::setDefaultFormat(fmt);
 
