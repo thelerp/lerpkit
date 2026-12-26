@@ -1,5 +1,4 @@
 // Advanced Desktop Views: SplitView, ImageView, VirtualGrid.
-// Direct QtQuick scene-graph views without QQmlEngine or Qt6::Svg.
 #include "lerp/kit/LerpKit.hpp"
 #include "ContinuousRect.hpp"
 #include "MotionAndShadow.hpp"
@@ -11,7 +10,6 @@
 #include <QPointer>
 #include <QSGImageNode>
 #include <QSGTexture>
-#include <QtQuick/private/qquickevents_p_p.h>
 
 #include <algorithm>
 #include <cmath>
@@ -29,27 +27,26 @@ SplitView::SplitView(FlexDirection dir, QQuickItem* parent)
     , m_dir(dir) {
   setClip(true);
 
-  auto* line = new QQuickRectangle(this);
+  auto* line = new detail::ContinuousRect(this);
   line->setZ(10);
   m_handleLine = line;
 
-  auto* drag = new QQuickMouseArea(this);
+  auto* drag = new detail::PointerArea(this);
   drag->setHoverEnabled(true);
   drag->setZ(15);
   drag->setCursorShape(dir == FlexDirection::Row ? Qt::SplitHCursor : Qt::SplitVCursor);
-  connect(drag, &QQuickMouseArea::hoveredChanged, this, [this]() {
+  connect(drag, &detail::PointerArea::hoveredChanged, this, [this]() {
     m_handleHovered = asMouse(m_handleDrag)->hovered();
     syncHandleTheme();
   });
-  connect(drag, &QQuickMouseArea::pressed, this, [this](QQuickMouseEvent* ev) {
-    if (!ev) return;
-    const QPointF p = m_handleDrag->mapToItem(this, QPointF(ev->x(), ev->y()));
+  connect(drag, &detail::PointerArea::pressed, this, [this](QPointF pos, Qt::MouseButton, Qt::KeyboardModifiers) {
+    const QPointF p = m_handleDrag->mapToItem(this, pos);
     m_dragStartPos = (m_dir == FlexDirection::Row) ? p.x() : p.y();
     m_dragStartSize = m_firstSize;
   });
-  connect(drag, &QQuickMouseArea::positionChanged, this, [this](QQuickMouseEvent* ev) {
-    if (!ev || !asMouse(m_handleDrag)->isPressed()) return;
-    const QPointF p = m_handleDrag->mapToItem(this, QPointF(ev->x(), ev->y()));
+  connect(drag, &detail::PointerArea::positionChanged, this, [this](QPointF pos, Qt::MouseButtons, Qt::KeyboardModifiers) {
+    if (!asMouse(m_handleDrag)->isPressed()) return;
+    const QPointF p = m_handleDrag->mapToItem(this, pos);
     const qreal cur = (m_dir == FlexDirection::Row) ? p.x() : p.y();
     setFirstSize(m_dragStartSize + (cur - m_dragStartPos));
   });
@@ -106,14 +103,16 @@ void SplitView::setFirstVisible(bool visible) {
   detail::animateScalar(
       this, "split_vis", from, to, 200, QEasingCurve::OutCubic,
       [self](qreal p) {
-        if (!self) return;
-        self->m_animProgress = p;
-        self->layoutPanes();
+        if (auto* s = self.data()) {
+          s->m_animProgress = p;
+          s->layoutPanes();
+        }
       },
       [self, to]() {
-        if (!self) return;
-        self->m_animProgress = to;
-        self->layoutPanes();
+        if (auto* s = self.data()) {
+          s->m_animProgress = to;
+          s->layoutPanes();
+        }
       });
 }
 
@@ -196,7 +195,7 @@ void SplitView::geometryChange(const QRectF& newGeo, const QRectF& oldGeo) {
   layoutPanes();
 }
 
-// ImageView (Zero-QQmlEngine HiDPI QSGImageNode)
+// ImageView (HiDPI QSGImageNode)
 ImageView::ImageView(QQuickItem* parent)
     : QQuickItem(parent) {
   setFlag(ItemHasContents, true);
@@ -414,15 +413,15 @@ QSGNode* ImageView::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*) {
   return node;
 }
 
-// VirtualGrid (O(1) Recycled 2D Grid on QQuickFlickable)
+// VirtualGrid (O(1) Recycled 2D Grid on SmoothScrollArea)
 VirtualGrid::VirtualGrid(QQuickItem* parent)
     : QQuickItem(parent) {
-  auto* f = new detail::SmoothFlickable(this);
+  auto* f = new detail::SmoothScrollArea(this);
   m_flick = f;
 
   m_scrollThumb = detail::createOverlayScrollbar(this);
 
-  connect(f, &QQuickFlickable::contentYChanged, this, [this]() {
+  connect(f, &detail::SmoothScrollArea::contentYChanged, this, [this]() {
     syncViewport(false);
     syncScrollbar();
   });
@@ -530,15 +529,14 @@ int VirtualGrid::visibleRows() const noexcept {
 void VirtualGrid::ensureBgMouseArea() {
   if (m_bgMouse) return;
   auto* f = asFlick(m_flick);
-  auto* ma = new QQuickMouseArea(f->contentItem());
+  auto* ma = new detail::PointerArea(f->contentItem());
   ma->setZ(-1);
   ma->setAcceptedButtons(Qt::LeftButton | Qt::RightButton);
   ma->setSize(QSizeF(width(), std::max(height(), f->contentHeight())));
-  connect(ma, &QQuickMouseArea::clicked, this, [this](QQuickMouseEvent* ev) {
-    if (!ev) return;
-    if (ev->button() == Qt::RightButton) {
-      if (m_onBgContextMenu) m_onBgContextMenu(m_bgMouse->mapToScene(QPointF(ev->x(), ev->y())));
-    } else if (ev->button() == Qt::LeftButton) {
+  connect(ma, &detail::PointerArea::clicked, this, [this](QPointF pos, Qt::MouseButton btn, Qt::KeyboardModifiers) {
+    if (btn == Qt::RightButton) {
+      if (m_onBgContextMenu) m_onBgContextMenu(m_bgMouse->mapToScene(pos));
+    } else if (btn == Qt::LeftButton) {
       if (m_onBgClick) m_onBgClick();
     }
   });

@@ -13,8 +13,6 @@
 #include <QSGImageNode>
 #include <QSGTexture>
 
-#include <QtQuick/private/qquickevents_p_p.h>
-
 #include <algorithm>
 #include <cmath>
 
@@ -37,32 +35,31 @@ Button::Button(QQuickItem* parent)
   bg->setRadius(Tokens::Radius::Lg);
   m_bgRect = bg;
 
-  auto* txt = new QQuickText(this);
-  txt->setTextFormat(QQuickText::PlainText);
+  auto* txt = new detail::TextItem(this);
   txt->setFont(Theme::instance().uiFont(Tokens::Type::Body, QFont::Medium));
-  txt->setHAlign(QQuickText::AlignHCenter);
-  txt->setVAlign(QQuickText::AlignVCenter);
+  txt->setHAlign(Qt::AlignHCenter);
+  txt->setVAlign(Qt::AlignVCenter);
   m_textItem = txt;
 
-  auto* ma = new QQuickMouseArea(this);
+  auto* ma = new detail::PointerArea(this);
   ma->setHoverEnabled(true);
   ma->setCursorShape(Qt::PointingHandCursor);
   m_mouseArea = ma;
 
   setTransformOrigin(QQuickItem::Center);
-  connect(ma, &QQuickMouseArea::hoveredChanged, this, [this]() {
+  connect(ma, &detail::PointerArea::hoveredChanged, this, [this]() {
     m_hovered = asMouse(m_mouseArea)->hovered();
     if (!m_hovered && m_glassBg) {
       m_glassBg->setPointerPosition(QPointF(), false);
     }
     syncVisuals();
   });
-  connect(ma, &QQuickMouseArea::positionChanged, this, [this](QQuickMouseEvent* ev) {
-    if (ev && m_glassBg && m_glassStyle != GlassStyle::None) {
-      m_glassBg->setPointerPosition(QPointF(ev->x(), ev->y()), m_hovered);
+  connect(ma, &detail::PointerArea::positionChanged, this, [this](QPointF pos, Qt::MouseButtons, Qt::KeyboardModifiers) {
+    if (m_glassBg && m_glassStyle != GlassStyle::None) {
+      m_glassBg->setPointerPosition(pos, m_hovered);
     }
   });
-  connect(ma, &QQuickMouseArea::pressedChanged, this, [this]() {
+  connect(ma, &detail::PointerArea::pressedChanged, this, [this]() {
     m_pressed = asMouse(m_mouseArea)->isPressed();
     if (m_enabled && isVisible() && window()) {
       const qreal target = m_pressed ? 0.96 : 1.0;
@@ -74,7 +71,7 @@ Button::Button(QQuickItem* parent)
     }
     syncVisuals();
   });
-  connect(ma, &QQuickMouseArea::clicked, this, [this](QQuickMouseEvent*) {
+  connect(ma, &detail::PointerArea::clicked, this, [this](QPointF, Qt::MouseButton, Qt::KeyboardModifiers) {
     if (m_enabled && m_onClick) m_onClick();
   });
   connect(this, &QQuickItem::activeFocusChanged, this, [this](bool focused) {
@@ -298,7 +295,11 @@ void Button::setActive(bool active) {
 }
 
 void Button::setVisibleInLayout(bool v) {
-  if (isVisible() == v) return;
+  detail::setExplicitVisibleHint(this, v);
+  if (isVisible() == v) {
+    if (auto* p = qobject_cast<FlexItem*>(parentItem())) p->markLayoutDirty();
+    return;
+  }
   setVisible(v);
   if (auto* p = qobject_cast<FlexItem*>(parentItem())) p->markLayoutDirty();
 }
@@ -478,7 +479,7 @@ void Button::layoutContent() {
     m_iconItem->setSize(m_iconSize);
     m_textItem->setPosition(QPointF(std::round(x0 + m_iconSize + gap), 0.0));
     m_textItem->setSize(QSizeF(std::max<qreal>(0.0, w - (x0 + m_iconSize + gap) - hPad), h));
-    asText(m_textItem)->setHAlign(QQuickText::AlignLeft);
+    asText(m_textItem)->setHAlign(Qt::AlignLeft);
   } else if (hasIcon) {
     m_iconItem->setX(std::round((w - m_iconSize) * 0.5));
     m_iconItem->setY(std::round((h - m_iconSize) * 0.5));
@@ -491,15 +492,15 @@ void Button::layoutContent() {
     if (m_textAlign == TextAlign::Start) {
       m_textItem->setX(hPad);
       m_textItem->setWidth(std::max<qreal>(0.0, w - hPad * 2.0));
-      asText(m_textItem)->setHAlign(QQuickText::AlignLeft);
+      asText(m_textItem)->setHAlign(Qt::AlignLeft);
     } else if (m_textAlign == TextAlign::End) {
       m_textItem->setX(hPad);
       m_textItem->setWidth(std::max<qreal>(0.0, w - hPad * 2.0));
-      asText(m_textItem)->setHAlign(QQuickText::AlignRight);
+      asText(m_textItem)->setHAlign(Qt::AlignRight);
     } else {
       m_textItem->setX(0);
       m_textItem->setWidth(w);
-      asText(m_textItem)->setHAlign(QQuickText::AlignHCenter);
+      asText(m_textItem)->setHAlign(Qt::AlignHCenter);
     }
     m_textItem->setY(0);
     m_textItem->setHeight(h);
@@ -541,19 +542,18 @@ void Segmented::setOptions(const std::vector<QString>& labels) {
 
   qreal maxSegW = 42.0;
   for (int i = 0; i < static_cast<int>(labels.size()); ++i) {
-    auto* txt = new QQuickText(this);
-    txt->setTextFormat(QQuickText::PlainText);
+    auto* txt = new detail::TextItem(this);
     txt->setText(labels[static_cast<std::size_t>(i)]);
     txt->setFont(Theme::instance().uiFont(Tokens::Type::Label, QFont::Medium));
-    txt->setHAlign(QQuickText::AlignHCenter);
-    txt->setVAlign(QQuickText::AlignVCenter);
+    txt->setHAlign(Qt::AlignHCenter);
+    txt->setVAlign(Qt::AlignVCenter);
     txt->setZ(2);
     maxSegW = std::max<qreal>(maxSegW, txt->implicitWidth() + 22.0);
 
-    auto* ma = new QQuickMouseArea(this);
+    auto* ma = new detail::PointerArea(this);
     ma->setCursorShape(Qt::PointingHandCursor);
     ma->setZ(3);
-    connect(ma, &QQuickMouseArea::clicked, this, [this, i](QQuickMouseEvent*) {
+    connect(ma, &detail::PointerArea::clicked, this, [this, i](QPointF, Qt::MouseButton, Qt::KeyboardModifiers) {
       if (m_selected == i) return;
       setSelectedIndex(i);
       if (m_onChanged) m_onChanged(i);
@@ -640,7 +640,7 @@ void Segmented::geometryChange(const QRectF& newGeo, const QRectF& oldGeo) {
   layoutSegments();
 }
 
-// TextField (Disassembly-verified zero-QQmlEngine QQuickTextInput!)
+// TextField
 TextField::TextField(QQuickItem* parent)
     : QQuickItem(parent) {
   auto* bg = new detail::ContinuousRect(this);
@@ -652,23 +652,22 @@ TextField::TextField(QQuickItem* parent)
   m_leadingIcon->setColorRole(ColorRole::TextMuted);
   m_leadingIcon->setVisible(false);
 
-  auto* ph = new QQuickText(this);
-  ph->setTextFormat(QQuickText::PlainText);
+  auto* ph = new detail::TextItem(this);
   const QFont f = Theme::instance().uiFont(Tokens::Type::BodySm);
   ph->setFont(f);
-  ph->setVAlign(QQuickText::AlignVCenter);
-  ph->setElideMode(QQuickText::ElideRight);
+  ph->setVAlign(Qt::AlignVCenter);
+  ph->setElideMode(Qt::ElideRight);
   m_placeholder = ph;
 
-  auto* clickFocus = new QQuickMouseArea(this);
+  auto* clickFocus = new detail::PointerArea(this);
   clickFocus->setZ(-1);
   clickFocus->setCursorShape(Qt::IBeamCursor);
-  connect(clickFocus, &QQuickMouseArea::pressed, this, [this](QQuickMouseEvent*) { focusInput(); });
+  connect(clickFocus, &detail::PointerArea::pressed, this, [this](QPointF, Qt::MouseButton, Qt::KeyboardModifiers) { focusInput(); });
   m_clickFocus = clickFocus;
 
-  auto* inp = new QQuickTextInput(this);
+  auto* inp = new detail::TextInputItem(this);
   inp->setFont(f);
-  inp->setVAlign(QQuickTextInput::AlignVCenter);
+  inp->setVAlign(Qt::AlignVCenter);
   inp->setClip(true);
   inp->setSelectByMouse(true);
   inp->setFocusOnPress(true);
@@ -686,13 +685,13 @@ TextField::TextField(QQuickItem* parent)
   m_clearBtn->setVisible(false);
   m_clearBtn->setOnClick([this]() { clear(); });
 
-  connect(inp, &QQuickTextInput::textChanged, this, [this]() {
+  connect(inp, &detail::TextInputItem::textChanged, this, [this]() {
     const QString t = asTextInput(m_input)->text();
     m_placeholder->setVisible(t.isEmpty());
     m_clearBtn->setVisible(!t.isEmpty());
     if (m_onTextChanged) m_onTextChanged(t);
   });
-  connect(inp, &QQuickTextInput::accepted, this, [this]() {
+  connect(inp, &detail::TextInputItem::accepted, this, [this]() {
     if (m_onAccepted) m_onAccepted();
   });
   connect(inp, &QQuickItem::activeFocusChanged, this, [this](bool focused) {
@@ -720,7 +719,7 @@ void TextField::setPlaceholder(const QString& placeholder) {
 }
 
 void TextField::setPasswordMode(bool password) {
-  asTextInput(m_input)->setEchoMode(password ? QQuickTextInput::Password : QQuickTextInput::Normal);
+  asTextInput(m_input)->setEchoMode(password ? detail::TextInputItem::Password : detail::TextInputItem::Normal);
 }
 
 void TextField::setLeadingIcon(IconId id) {
@@ -751,6 +750,35 @@ void TextField::setFixedWidth(qreal w) {
   setWidth(w);
 }
 
+void TextField::setBorderless(bool borderless) {
+  if (m_borderless == borderless) return;
+  m_borderless = borderless;
+  syncVisuals();
+  layoutParts();
+}
+
+void TextField::setFontSize(int px) {
+  const int clamped = std::max(8, px);
+  auto* inp = asTextInput(m_input);
+  QFont f = inp->font();
+  f.setPixelSize(clamped);
+  inp->setFont(f);
+  auto* ph = asText(m_placeholder);
+  QFont pf = ph->font();
+  pf.setPixelSize(clamped);
+  ph->setFont(pf);
+}
+
+void TextField::setCustomTextColor(const QColor& color) {
+  m_customTextColor = color;
+  syncVisuals();
+}
+
+void TextField::setCustomPlaceholderColor(const QColor& color) {
+  m_customPlaceholderColor = color;
+  syncVisuals();
+}
+
 void TextField::focusInput() { asTextInput(m_input)->forceActiveFocus(); }
 void TextField::clearFocus() { asTextInput(m_input)->setFocus(false); }
 void TextField::selectRange(int start, int end) {
@@ -774,18 +802,23 @@ bool TextField::dispatchKeyPress(int key, Qt::KeyboardModifiers mods) {
 void TextField::syncVisuals() {
   auto* bg = asCRect(m_bgRect);
   const bool winActive = detail::isItemWindowActive(this);
-  bg->setColor(resolveColor(ColorRole::SurfaceHigh));
-  bg->setBorderColor(resolveColor(ColorRole::FocusRing));
-  bg->setBorderWidth((m_focused && winActive) ? Tokens::Border::Focus : 0.0);
+  if (m_borderless) {
+    bg->setColor(Qt::transparent);
+    bg->setBorderWidth(0.0);
+  } else {
+    bg->setColor(resolveColor(ColorRole::SurfaceHigh));
+    bg->setBorderColor(resolveColor(ColorRole::FocusRing));
+    bg->setBorderWidth((m_focused && winActive) ? Tokens::Border::Focus : 0.0);
+  }
 
   const QString& fam = Theme::instance().fontFamily();
   auto* inp = asTextInput(m_input);
-  inp->setColor(resolveColor(ColorRole::Text));
+  inp->setColor(m_customTextColor.isValid() ? m_customTextColor : resolveColor(ColorRole::Text));
   inp->setSelectionColor(resolveColor(ColorRole::Accent));
   inp->setSelectedTextColor(resolveColor(ColorRole::AccentText));
   applyFontFamily(inp, fam);
   auto* ph = asText(m_placeholder);
-  ph->setColor(resolveColor(ColorRole::TextMuted));
+  ph->setColor(m_customPlaceholderColor.isValid() ? m_customPlaceholderColor : resolveColor(ColorRole::TextMuted));
   applyFontFamily(ph, fam);
 }
 
@@ -795,15 +828,15 @@ void TextField::layoutParts() {
   m_bgRect->setSize(QSizeF(w, h));
   if (m_clickFocus) m_clickFocus->setSize(QSizeF(w, h));
 
-  qreal left = 10.0;
+  qreal left = m_borderless ? 0.0 : 10.0;
   if (m_leadingIcon->isVisible()) {
-    m_leadingIcon->setX(10.0);
+    m_leadingIcon->setX(m_borderless ? 2.0 : 10.0);
     m_leadingIcon->setY((h - 14.0) * 0.5);
     m_leadingIcon->setWidth(14.0);
     m_leadingIcon->setHeight(14.0);
-    left = 30.0;
+    left = m_borderless ? 22.0 : 30.0;
   }
-  const qreal rightPad = 28.0;
+  const qreal rightPad = m_borderless ? (m_clearBtn->isVisible() ? 24.0 : 0.0) : 28.0;
   const qreal textW = std::max<qreal>(0.0, w - left - rightPad);
   m_input->setX(left);
   m_input->setY(0);
@@ -826,13 +859,13 @@ void TextField::geometryChange(const QRectF& newGeo, const QRectF& oldGeo) {
 // UsageBar
 UsageBar::UsageBar(QQuickItem* parent)
     : QQuickItem(parent) {
-  auto* track = new QQuickRectangle(this);
-  track->setAntialiasing(true);
+  auto* track = new detail::ContinuousRect(this);
+  track->setCornerCurve(CornerCurve::Circular);
   track->setRadius(3.0);
   m_track = track;
 
-  auto* fill = new QQuickRectangle(this);
-  fill->setAntialiasing(true);
+  auto* fill = new detail::ContinuousRect(this);
+  fill->setCornerCurve(CornerCurve::Circular);
   fill->setRadius(3.0);
   m_fill = fill;
 
@@ -844,7 +877,7 @@ UsageBar::UsageBar(QQuickItem* parent)
 }
 
 void UsageBar::setValue(double ratio01) {
-  const double clamped = std::clamp(ratio01, 0.0, 1.0);
+  const double clamped = std::isfinite(ratio01) ? std::clamp(ratio01, 0.0, 1.0) : 0.0;
   if (std::abs(m_value - clamped) < 1e-4) return;
   m_value = clamped;
   m_fill->setWidth(width() * m_value);

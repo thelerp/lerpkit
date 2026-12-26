@@ -1,5 +1,4 @@
 // Reusable LerpKit UI Primitives & Dialog Helpers.
-// Uses ONLY the public LerpKit.hpp API (zero Qt private headers!).
 #include "lerp/kit/LerpKit.hpp"
 
 #include <QFont>

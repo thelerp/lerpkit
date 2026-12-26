@@ -1,5 +1,4 @@
 // Core Lerp Desktop Controls: ScrollView, Switch, CheckBox, Slider, ContextMenu, ComboBox.
-// Direct QtQuick scene-graph controls without QQmlEngine or Qt6::Svg.
 #include "lerp/kit/LerpKit.hpp"
 #include "MotionAndShadow.hpp"
 #include "PrivateHelpers.hpp"
@@ -8,7 +7,6 @@
 #include <QFontMetricsF>
 #include <QKeyEvent>
 #include <QPointer>
-#include <QtQuick/private/qquickevents_p_p.h>
 
 #include <algorithm>
 #include <cmath>
@@ -26,7 +24,7 @@ using detail::shiftLum;
 // ScrollView (Heterogeneous Vertical Scrolling for Settings / Forms / Sidebars)
 ScrollView::ScrollView(QQuickItem* parent)
     : QQuickItem(parent) {
-  auto* f = new detail::SmoothFlickable(this);
+  auto* f = new detail::SmoothScrollArea(this);
   m_flick = f;
 
   m_content = new FlexItem(FlexDirection::Column, f->contentItem());
@@ -36,7 +34,7 @@ ScrollView::ScrollView(QQuickItem* parent)
 
   m_scrollThumb = detail::createOverlayScrollbar(this);
 
-  connect(f, &QQuickFlickable::contentYChanged, this, &ScrollView::syncScrollbar);
+  connect(f, &detail::SmoothScrollArea::contentYChanged, this, &ScrollView::syncScrollbar);
   connect(m_content, &QQuickItem::implicitHeightChanged, this, &ScrollView::syncContentGeometry);
   connect(&Theme::instance(), &Theme::changed, this, &ScrollView::syncScrollbar);
 
@@ -55,6 +53,33 @@ void ScrollView::setContentSpacing(qreal gap) {
 }
 
 void ScrollView::scrollToTop() { asFlick(m_flick)->setContentY(0.0); }
+
+qreal ScrollView::contentY() const {
+  return m_flick ? asFlick(m_flick)->contentY() : 0.0;
+}
+
+void ScrollView::setContentY(qreal y) {
+  if (!m_flick) return;
+  auto* f = asFlick(m_flick);
+  const qreal maxScroll = std::max<qreal>(0.0, f->contentHeight() - height());
+  f->setContentY(std::clamp(y, 0.0, maxScroll));
+}
+
+void ScrollView::ensureRangeVisible(qreal top, qreal bottom, qreal margin) {
+  if (!m_flick) return;
+  auto* f = asFlick(m_flick);
+  const qreal vh = height();
+  if (vh <= 0.0) return;
+  const qreal curY = f->contentY();
+  const qreal wantTop = top - margin;
+  const qreal wantBottom = bottom + margin;
+  const qreal maxScroll = std::max<qreal>(0.0, f->contentHeight() - vh);
+  if (wantTop < curY) {
+    f->setContentY(std::clamp(wantTop, 0.0, maxScroll));
+  } else if (wantBottom > curY + vh) {
+    f->setContentY(std::clamp(wantBottom - vh, 0.0, maxScroll));
+  }
+}
 
 void ScrollView::syncContentGeometry() {
   if (m_syncing) return;
@@ -99,28 +124,28 @@ void ScrollView::geometryChange(const QRectF& newGeo, const QRectF& oldGeo) {
 Switch::Switch(QQuickItem* parent)
     : QQuickItem(parent) {
   setActiveFocusOnTab(true);
-  auto* track = new QQuickRectangle(this);
-  track->setAntialiasing(true);
+  auto* track = new detail::ContinuousRect(this);
+  track->setCornerCurve(CornerCurve::Circular);
   track->setRadius(11.5);
   m_track = track;
 
-  auto* knob = new QQuickRectangle(this);
-  knob->setAntialiasing(true);
+  auto* knob = new detail::ContinuousRect(this);
+  knob->setCornerCurve(CornerCurve::Circular);
   knob->setRadius(9.5);
   knob->setSize(QSizeF(26.0, 19.0));
   knob->setTransformOrigin(QQuickItem::Center);
   knob->setZ(2);
   m_knob = knob;
 
-  auto* ma = new QQuickMouseArea(this);
+  auto* ma = new detail::PointerArea(this);
   ma->setHoverEnabled(true);
   ma->setCursorShape(Qt::PointingHandCursor);
   ma->setZ(3);
-  connect(ma, &QQuickMouseArea::hoveredChanged, this, [this]() {
+  connect(ma, &detail::PointerArea::hoveredChanged, this, [this]() {
     m_hovered = asMouse(m_mouseArea)->hovered();
     syncVisuals();
   });
-  connect(ma, &QQuickMouseArea::pressedChanged, this, [this]() {
+  connect(ma, &detail::PointerArea::pressedChanged, this, [this]() {
     if (!m_enabled || !m_knob) return;
     const bool down = asMouse(m_mouseArea)->isPressed();
     if (isVisible() && window()) {
@@ -131,7 +156,7 @@ Switch::Switch(QQuickItem* parent)
       m_knob->setScale(1.0);
     }
   });
-  connect(ma, &QQuickMouseArea::clicked, this, [this](QQuickMouseEvent*) {
+  connect(ma, &detail::PointerArea::clicked, this, [this](QPointF, Qt::MouseButton, Qt::KeyboardModifiers) {
     if (!m_enabled) return;
     setChecked(!m_checked);
     if (m_onToggled) m_onToggled(m_checked);
@@ -190,10 +215,10 @@ void Switch::syncVisuals() {
     tr->setColor(bg);
   }
   if (m_focused && m_enabled) {
-    tr->border()->setColor(resolveColor(ColorRole::FocusRing));
-    tr->border()->setWidth(Tokens::Border::Focus);
+    tr->setBorderColor(resolveColor(ColorRole::FocusRing));
+    tr->setBorderWidth(Tokens::Border::Focus);
   } else {
-    tr->border()->setWidth(0.0);
+    tr->setBorderWidth(0.0);
   }
 
   const qreal pad = 2.0;
@@ -207,7 +232,7 @@ void Switch::syncVisuals() {
   kn->setY(pad);
   if (canAnim && kn->x() > 0.0 && std::abs(kn->x() - targetX) > 0.5) {
     const qreal startX = kn->x();
-    QPointer<QQuickRectangle> safeKn(kn);
+    QPointer<detail::ContinuousRect> safeKn(kn);
     detail::animateSpring(this, "sw_knob", 220, 0.78, 520.0,
                           [safeKn, startX, targetX](qreal t) {
                             if (safeKn) safeKn->setX(startX + (targetX - startX) * t);
@@ -254,21 +279,20 @@ CheckBox::CheckBox(QQuickItem* parent)
   m_checkIcon->setZ(2);
   m_checkIcon->setVisible(false);
 
-  auto* lbl = new QQuickText(this);
-  lbl->setTextFormat(QQuickText::PlainText);
+  auto* lbl = new detail::TextItem(this);
   lbl->setFont(Theme::instance().uiFont(Tokens::Type::BodySm));
-  lbl->setVAlign(QQuickText::AlignVCenter);
+  lbl->setVAlign(Qt::AlignVCenter);
   m_label = lbl;
 
-  auto* ma = new QQuickMouseArea(this);
+  auto* ma = new detail::PointerArea(this);
   ma->setHoverEnabled(true);
   ma->setCursorShape(Qt::PointingHandCursor);
   ma->setZ(3);
-  connect(ma, &QQuickMouseArea::hoveredChanged, this, [this]() {
+  connect(ma, &detail::PointerArea::hoveredChanged, this, [this]() {
     m_hovered = asMouse(m_mouseArea)->hovered();
     syncVisuals();
   });
-  connect(ma, &QQuickMouseArea::clicked, this, [this](QQuickMouseEvent*) {
+  connect(ma, &detail::PointerArea::clicked, this, [this](QPointF, Qt::MouseButton, Qt::KeyboardModifiers) {
     if (!m_enabled) return;
     setChecked(!m_checked);
     if (m_onToggled) m_onToggled(m_checked);
@@ -395,50 +419,50 @@ void CheckBox::geometryChange(const QRectF& newGeo, const QRectF& oldGeo) {
 Slider::Slider(QQuickItem* parent)
     : QQuickItem(parent) {
   setActiveFocusOnTab(true);
-  auto* tr = new QQuickRectangle(this);
-  tr->setAntialiasing(true);
+  auto* tr = new detail::ContinuousRect(this);
+  tr->setCornerCurve(CornerCurve::Circular);
   tr->setRadius(3.0);
   m_track = tr;
 
-  auto* fill = new QQuickRectangle(this);
-  fill->setAntialiasing(true);
+  auto* fill = new detail::ContinuousRect(this);
+  fill->setCornerCurve(CornerCurve::Circular);
   fill->setRadius(3.0);
   fill->setZ(1);
   m_fill = fill;
 
-  auto* knob = new QQuickRectangle(this);
-  knob->setAntialiasing(true);
+  auto* knob = new detail::ContinuousRect(this);
+  knob->setCornerCurve(CornerCurve::Circular);
   knob->setRadius(8.0);
   knob->setSize(QSizeF(16.0, 16.0));
   knob->setTransformOrigin(QQuickItem::Center);
   knob->setZ(2);
   m_knob = knob;
 
-  auto* ma = new QQuickMouseArea(this);
+  auto* ma = new detail::PointerArea(this);
   ma->setHoverEnabled(true);
   ma->setPreventStealing(true);
   ma->setCursorShape(Qt::PointingHandCursor);
   ma->setZ(3);
-  connect(ma, &QQuickMouseArea::hoveredChanged, this, [this]() {
+  connect(ma, &detail::PointerArea::hoveredChanged, this, [this]() {
     m_hovered = asMouse(m_mouseArea)->hovered();
     syncVisuals();
   });
-  connect(ma, &QQuickMouseArea::pressed, this, [this](QQuickMouseEvent* ev) {
-    if (!m_enabled || !ev) return;
+  connect(ma, &detail::PointerArea::pressed, this, [this](QPointF pos, Qt::MouseButton, Qt::KeyboardModifiers) {
+    if (!m_enabled) return;
     m_dragging = true;
     const double prev = m_value;
-    updateFromX(ev->x());
+    updateFromX(pos.x());
     if (qFuzzyCompare(prev, m_value)) syncVisuals();
   });
-  connect(ma, &QQuickMouseArea::positionChanged, this, [this](QQuickMouseEvent* ev) {
-    if (!m_enabled || !m_dragging || !ev) return;
-    updateFromX(ev->x());
+  connect(ma, &detail::PointerArea::positionChanged, this, [this](QPointF pos, Qt::MouseButtons, Qt::KeyboardModifiers) {
+    if (!m_enabled || !m_dragging) return;
+    updateFromX(pos.x());
   });
-  connect(ma, &QQuickMouseArea::released, this, [this](QQuickMouseEvent*) {
+  connect(ma, &detail::PointerArea::released, this, [this](QPointF, Qt::MouseButton, Qt::KeyboardModifiers) {
     m_dragging = false;
     syncVisuals();
   });
-  connect(ma, &QQuickMouseArea::canceled, this, [this]() {
+  connect(ma, &detail::PointerArea::canceled, this, [this]() {
     if (!m_dragging) return;
     m_dragging = false;
     syncVisuals();
@@ -536,7 +560,7 @@ void Slider::syncVisuals() {
   kn->setColor(resolveColor(ColorRole::ControlThumb));
   const qreal targetScale = (m_enabled && m_dragging) ? 1.10 : ((m_enabled && m_hovered) ? 1.14 : 1.0);
   if (isVisible() && window() && std::abs(kn->scale() - targetScale) > 0.005) {
-    QPointer<QQuickRectangle> safeKn(kn);
+    QPointer<detail::ContinuousRect> safeKn(kn);
     detail::animateScalar(this, "sld_knob", kn->scale(), targetScale, 120, QEasingCurve::OutCubic,
                           [safeKn](qreal s) { if (safeKn) safeKn->setScale(s); });
   } else if (!window() || !isVisible()) {
@@ -544,11 +568,11 @@ void Slider::syncVisuals() {
     kn->setScale(targetScale);
   }
   if (m_focused && m_enabled) {
-    kn->border()->setColor(resolveColor(ColorRole::FocusRing));
-    kn->border()->setWidth(Tokens::Border::Focus);
+    kn->setBorderColor(resolveColor(ColorRole::FocusRing));
+    kn->setBorderWidth(Tokens::Border::Focus);
   } else {
-    kn->border()->setColor(dark ? QColor(Qt::transparent) : resolveColor(ColorRole::BorderStrong));
-    kn->border()->setWidth(dark ? 0.0 : Tokens::Border::Hairline);
+    kn->setBorderColor(dark ? QColor(Qt::transparent) : resolveColor(ColorRole::BorderStrong));
+    kn->setBorderWidth(dark ? 0.0 : Tokens::Border::Hairline);
   }
 
   m_mouseArea->setSize(QSizeF(w, h));
@@ -692,12 +716,11 @@ ComboBox::ComboBox(QQuickItem* parent)
   bg->setRadius(Tokens::Radius::Md);
   m_bgRect = bg;
 
-  auto* lbl = new QQuickText(this);
-  lbl->setTextFormat(QQuickText::PlainText);
+  auto* lbl = new detail::TextItem(this);
   lbl->setFont(Theme::instance().uiFont(Tokens::Type::BodySm));
-  lbl->setVAlign(QQuickText::AlignVCenter);
-  lbl->setHAlign(m_flat ? QQuickText::AlignRight : QQuickText::AlignLeft);
-  lbl->setElideMode(QQuickText::ElideRight);
+  lbl->setVAlign(Qt::AlignVCenter);
+  lbl->setHAlign(m_flat ? Qt::AlignRight : Qt::AlignLeft);
+  lbl->setElideMode(Qt::ElideRight);
   m_label = lbl;
 
   m_chevron = new Icon(this);
@@ -705,15 +728,15 @@ ComboBox::ComboBox(QQuickItem* parent)
   m_chevron->setSize(kComboChevronSize);
   m_chevron->setColorRole(ColorRole::TextSecondary);
 
-  auto* ma = new QQuickMouseArea(this);
+  auto* ma = new detail::PointerArea(this);
   ma->setHoverEnabled(true);
   ma->setCursorShape(Qt::PointingHandCursor);
   ma->setZ(3);
-  connect(ma, &QQuickMouseArea::hoveredChanged, this, [this]() {
+  connect(ma, &detail::PointerArea::hoveredChanged, this, [this]() {
     m_hovered = asMouse(m_mouseArea)->hovered();
     syncVisuals();
   });
-  connect(ma, &QQuickMouseArea::clicked, this, [this](QQuickMouseEvent*) { openPopup(); });
+  connect(ma, &detail::PointerArea::clicked, this, [this](QPointF, Qt::MouseButton, Qt::KeyboardModifiers) { openPopup(); });
   connect(this, &QQuickItem::activeFocusChanged, this, [this](bool focused) {
     m_focused = focused;
     syncVisuals();
@@ -775,7 +798,7 @@ void ComboBox::setFixedWidth(qreal w) {
 void ComboBox::setFlat(bool flat) {
   if (m_flat == flat) return;
   m_flat = flat;
-  asText(m_label)->setHAlign(m_flat ? QQuickText::AlignRight : QQuickText::AlignLeft);
+  asText(m_label)->setHAlign(m_flat ? Qt::AlignRight : Qt::AlignLeft);
   m_chevron->setIcon(m_flat ? IconId::ChevD : IconId::ChevUD);
   syncVisuals();
 }
@@ -804,9 +827,10 @@ void ComboBox::openPopup() {
     mi.label = m_options[static_cast<std::size_t>(i)];
     mi.checked = (i == m_selected);
     mi.onTriggered = [self, i]() {
-      if (self.isNull() || self->m_selected == i) return;
-      self->setSelectedIndex(i);
-      if (self->m_onChanged) self->m_onChanged(i);
+      auto* s = self.data();
+      if (!s || s->m_selected == i) return;
+      s->setSelectedIndex(i);
+      if (auto* s2 = self.data(); s2 && s2->m_onChanged) s2->m_onChanged(i);
     };
     items.push_back(std::move(mi));
   }

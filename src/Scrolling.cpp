@@ -5,100 +5,13 @@
 
 #include <QCursor>
 #include <QHoverEvent>
-#include <QInputDevice>
 #include <QMouseEvent>
 #include <QWheelEvent>
-
-#include <QtQuick/private/qquickevents_p_p.h>
 
 #include <algorithm>
 #include <cmath>
 
 namespace lerp::kit::detail {
-
-// SmoothFlickable
-SmoothFlickable::SmoothFlickable(QQuickItem* parent) : QQuickFlickable(parent) {
-  setClip(true);
-  setFlickableDirection(QQuickFlickable::VerticalFlick);
-  setBoundsBehavior(QQuickFlickable::StopAtBounds);
-  setPixelAligned(true);
-}
-
-void SmoothFlickable::cancelWheelAnim() {
-  stopTaggedAnim(this, "flick_wheel");
-  m_animActive = false;
-  m_targetY = contentY();
-}
-
-void SmoothFlickable::wheelEvent(QWheelEvent* ev) {
-  if (!ev) return;
-  if (ev->modifiers() & Qt::ControlModifier) {
-    ev->ignore();
-    return;
-  }
-  const qreal maxY = std::max<qreal>(0.0, contentHeight() - height());
-  if (maxY <= 0.5) {
-    ev->ignore();
-    return;
-  }
-
-  // Only treat as precision touchpad when the device is actually a TouchPad or reports a scroll phase.
-  // On Qt6 Wayland, regular mouse wheels populate pixelDelta (~15px/notch) with NoScrollPhase;
-  // using angleDelta with rapid-spin acceleration gives responsive wheel scrolling.
-  const bool isTouchpad =
-      (ev->deviceType() == QInputDevice::DeviceType::TouchPad) ||
-      (ev->phase() != Qt::NoScrollPhase);
-  if (isTouchpad && !ev->pixelDelta().isNull() && ev->pixelDelta().y() != 0) {
-    cancelWheelAnim();
-    const qreal nextY = std::clamp<qreal>(
-        contentY() - static_cast<qreal>(ev->pixelDelta().y()) * 2.6, 0.0, maxY);
-    m_targetY = nextY;
-    setContentY(nextY);
-    ev->accept();
-    return;
-  }
-
-  qreal dy = static_cast<qreal>(ev->angleDelta().y());
-  if (dy == 0.0 && !ev->pixelDelta().isNull()) {
-    dy = static_cast<qreal>(ev->pixelDelta().y()) * 8.0;
-  }
-  if (dy == 0.0) {
-    ev->ignore();
-    return;
-  }
-
-  // Progressive wheel spin acceleration (macOS/Chromium feel): fast consecutive flicks
-  // ramp smoothly from 360dp/notch up to 2.2x so large folders zip by effortlessly.
-  const int dir = (dy > 0.0) ? 1 : -1;
-  if (m_wheelTimer.isValid() && m_wheelTimer.elapsed() < 155 && dir == m_lastWheelDir) {
-    m_wheelStreak = std::min(m_wheelStreak + 1, 6);
-  } else {
-    m_wheelStreak = 0;
-  }
-  m_lastWheelDir = dir;
-  m_wheelTimer.restart();
-
-  const qreal accel = 1.0 + static_cast<qreal>(m_wheelStreak) * 0.22;
-  const qreal step = -(dy / 120.0) * 360.0 * accel;
-  const qreal baseY = m_animActive ? m_targetY : contentY();
-  const qreal nextTarget = std::clamp<qreal>(baseY + step, 0.0, maxY);
-  if (std::abs(nextTarget - contentY()) < 0.5) {
-    ev->accept();
-    return;
-  }
-  m_targetY = nextTarget;
-  m_animActive = true;
-  QPointer<SmoothFlickable> self(this);
-  animateScalar(
-      this, "flick_wheel", contentY(), nextTarget, 78, QEasingCurve::OutCubic,
-      [self](qreal y) {
-        if (self) self->setContentY(y);
-      },
-      [self]() {
-        if (self) self->m_animActive = false;
-      });
-  ev->accept();
-}
 
 // OverlayScrollbar
 OverlayScrollbar::OverlayScrollbar(QQuickItem* parent) : QQuickItem(parent) {
@@ -108,8 +21,8 @@ OverlayScrollbar::OverlayScrollbar(QQuickItem* parent) : QQuickItem(parent) {
   setAcceptHoverEvents(true);
   setCursor(Qt::PointingHandCursor);
 
-  m_pill = new QQuickRectangle(this);
-  m_pill->setAntialiasing(true);
+  m_pill = new ContinuousRect(this);
+  m_pill->setCornerCurve(CornerCurve::Circular);
   m_pill->setRadius(Tokens::Scrollbar::Radius);
   m_pill->setWidth(Tokens::Scrollbar::Width);
   m_pill->setOpacity(0.0);
@@ -171,7 +84,7 @@ void OverlayScrollbar::hoverLeaveEvent(QHoverEvent*) {
 void OverlayScrollbar::mousePressEvent(QMouseEvent* ev) {
   if (!ev || ev->button() != Qt::LeftButton || !m_flick) return;
   ev->accept();
-  if (auto* sf = dynamic_cast<SmoothFlickable*>(m_flick.data())) sf->cancelWheelAnim();
+  if (auto* sf = dynamic_cast<SmoothScrollArea*>(m_flick.data())) sf->cancelWheelAnim();
   m_dragging = true;
   if (m_hideTimer) m_hideTimer->stop();
   fadePillTo(1.0, 60);
@@ -199,7 +112,7 @@ void OverlayScrollbar::mouseReleaseEvent(QMouseEvent* ev) {
 }
 
 void OverlayScrollbar::wheelEvent(QWheelEvent* ev) {
-  if (auto* sf = dynamic_cast<SmoothFlickable*>(m_flick.data())) {
+  if (auto* sf = dynamic_cast<SmoothScrollArea*>(m_flick.data())) {
     sf->wheelEvent(ev);
   } else if (ev) {
     ev->ignore();
@@ -220,7 +133,7 @@ void OverlayScrollbar::fadePillTo(qreal targetOpacity, int durationMs) {
     m_pill->setOpacity(targetOpacity);
     return;
   }
-  QPointer<QQuickRectangle> pill(m_pill);
+  QPointer<ContinuousRect> pill(m_pill);
   animateScalar(this, "sb_fade", m_pill->opacity(), targetOpacity, durationMs,
                 QEasingCurve::OutCubic, [pill](qreal op) {
                   if (pill) pill->setOpacity(op);
@@ -268,15 +181,15 @@ namespace lerp::kit {
 using detail::asFlick;
 using detail::asMouse;
 
-// VirtualList (O(1) Recycled C++23 Row Pool on QQuickFlickable)
+// VirtualList (O(1) Recycled C++23 Row Pool on SmoothScrollArea)
 VirtualList::VirtualList(QQuickItem* parent)
     : QQuickItem(parent) {
-  auto* f = new detail::SmoothFlickable(this);
+  auto* f = new detail::SmoothScrollArea(this);
   m_flick = f;
 
   m_scrollThumb = detail::createOverlayScrollbar(this);
 
-  connect(f, &QQuickFlickable::contentYChanged, this, [this]() {
+  connect(f, &detail::SmoothScrollArea::contentYChanged, this, [this]() {
     syncViewport(false);
     syncScrollbar();
   });
@@ -379,15 +292,14 @@ int VirtualList::visibleRows() const noexcept {
 void VirtualList::ensureBgMouseArea() {
   if (m_bgMouse) return;
   auto* f = asFlick(m_flick);
-  auto* ma = new QQuickMouseArea(f->contentItem());
+  auto* ma = new detail::PointerArea(f->contentItem());
   ma->setZ(-1);
   ma->setAcceptedButtons(Qt::LeftButton | Qt::RightButton);
   ma->setSize(QSizeF(width(), std::max(height(), f->contentHeight())));
-  connect(ma, &QQuickMouseArea::clicked, this, [this](QQuickMouseEvent* ev) {
-    if (!ev) return;
-    if (ev->button() == Qt::RightButton) {
-      if (m_onBgContextMenu) m_onBgContextMenu(m_bgMouse->mapToScene(QPointF(ev->x(), ev->y())));
-    } else if (ev->button() == Qt::LeftButton) {
+  connect(ma, &detail::PointerArea::clicked, this, [this](QPointF pos, Qt::MouseButton btn, Qt::KeyboardModifiers) {
+    if (btn == Qt::RightButton) {
+      if (m_onBgContextMenu) m_onBgContextMenu(m_bgMouse->mapToScene(pos));
+    } else if (btn == Qt::LeftButton) {
       if (m_onBgClick) m_onBgClick();
     }
   });
