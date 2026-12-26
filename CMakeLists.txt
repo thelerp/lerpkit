@@ -4,27 +4,29 @@ project(LerpKit VERSION 1.0.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
 set(CMAKE_INSTALL_RPATH "$ORIGIN:$ORIGIN/../lib:${CMAKE_INSTALL_PREFIX}/lib")
 
 include(CMakePackageConfigHelpers)
+include(cmake/LerpKitHardening.cmake)
 
 option(LERPKIT_BUILD_SHOWCASE "Build LerpKit UI showcase example" OFF)
 option(LERPKIT_BUILD_TESTS "Build LerpKit kernel sandbox test suite" ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Core CorePrivate Gui GuiPrivate Quick QuickPrivate Network DBus)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui GuiPrivate Quick QuickPrivate Network DBus)
 find_package(Qt6 QUIET COMPONENTS WaylandClient WaylandClientPrivate)
 find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND)
-  pkg_check_modules(LERP_THUMB_FFMPEG QUIET IMPORTED_TARGET libavformat libavcodec libswscale libavutil)
-  pkg_check_modules(LERP_THUMB_POPPLER QUIET IMPORTED_TARGET poppler-qt6)
-  pkg_check_modules(LERP_WAYLAND_CLIENT QUIET IMPORTED_TARGET wayland-client)
+  pkg_check_modules(THUMB_FFMPEG QUIET IMPORTED_TARGET libavformat libavcodec libswscale libavutil)
+  pkg_check_modules(THUMB_POPPLER QUIET IMPORTED_TARGET poppler-qt6)
+  pkg_check_modules(WAYLAND_CLIENT QUIET IMPORTED_TARGET wayland-client)
 endif()
 
 find_program(QT6_QSB qsb HINTS /usr/lib/qt6/bin /usr/lib64/qt6/bin REQUIRED)
-find_program(LERP_WAYLAND_SCANNER wayland-scanner)
-find_program(LERP_QT_WAYLAND_SCANNER qtwaylandscanner HINTS /usr/lib/qt6/libexec /usr/libexec/qt6 /usr/bin)
+find_program(WAYLAND_SCANNER wayland-scanner)
+find_program(QT_WAYLAND_SCANNER qtwaylandscanner HINTS /usr/lib/qt6/libexec /usr/libexec/qt6 /usr/bin)
 
 set(LERPKIT_RUNTIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime")
 set(LUCIDE_JS "${CMAKE_CURRENT_SOURCE_DIR}/assets/LucidePaths.js")
@@ -45,88 +47,181 @@ add_custom_command(
   COMMENT "lucide-gen: compiling LucidePaths.js -> 4-opcode C++ vector table"
 )
 
-# 0b. Precompile Liquid Glass GLSL 440 shaders -> embedded QSB header
-set(GEN_LIQUID_SHADER_HDR "${CMAKE_CURRENT_BINARY_DIR}/generated/LiquidGlassShaders.hpp")
-add_custom_command(
-  OUTPUT "${GEN_LIQUID_SHADER_HDR}"
-  COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/qsb-embed.py"
-          --qsb "${QT6_QSB}"
-          --vert "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/liquid_glass.vert"
-          --frag "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/liquid_glass.frag"
-          --out "${GEN_LIQUID_SHADER_HDR}"
-  DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/tools/qsb-embed.py"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/liquid_glass.vert"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/liquid_glass.frag"
-  COMMENT "qsb-embed: compiling Liquid Glass RHI shaders -> LiquidGlassShaders.hpp"
-)
+# Precompile Liquid Glass, ContinuousRect & TextAtlas GLSL 440 shaders -> .qsb resources
+# Using QSGMaterialShader::setShaderFileName keeps public Qt6::Quick API in liblerpkit.so.
+set(GEN_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/shaders")
+file(MAKE_DIRECTORY "${GEN_SHADER_DIR}")
+set(LERPKIT_QSB_FILES "")
+foreach(_sh IN ITEMS liquid_glass continuous_rect text_atlas)
+  set(_v_in  "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/${_sh}.vert")
+  set(_f_in  "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/${_sh}.frag")
+  set(_v_out "${GEN_SHADER_DIR}/${_sh}.vert.qsb")
+  set(_f_out "${GEN_SHADER_DIR}/${_sh}.frag.qsb")
+  add_custom_command(
+    OUTPUT "${_v_out}"
+    COMMAND "${QT6_QSB}" --glsl "150,300 es" --hlsl 50 --msl 12 --batchable -o "${_v_out}" "${_v_in}"
+    DEPENDS "${_v_in}"
+    COMMENT "qsb: compiling ${_sh}.vert -> ${_sh}.vert.qsb"
+  )
+  add_custom_command(
+    OUTPUT "${_f_out}"
+    COMMAND "${QT6_QSB}" --glsl "150,300 es" --hlsl 50 --msl 12 -o "${_f_out}" "${_f_in}"
+    DEPENDS "${_f_in}"
+    COMMENT "qsb: compiling ${_sh}.frag -> ${_sh}.frag.qsb"
+  )
+  list(APPEND SHADER_OUTPUTS "${_v_out}" "${_f_out}")
+  list(APPEND LERPKIT_QSB_FILES "${_v_out}" "${_f_out}")
+endforeach()
 
-# 0c. Generate Wayland wlr-layer-shell client protocol (for fullscreen overlays)
-set(LERP_LAYER_SHELL_SOURCES "")
+# Split public wayland-client blur protocol (liblerpkit) from QtWaylandClientPrivate layer-shell (lerpkit-qt-shim).
+set(BLUR_WAYLAND_SOURCES "")
+set(SHIM_WAYLAND_SOURCES "")
 set(LERP_HAS_LAYER_SHELL_SUPPORT OFF)
-if(TARGET Qt6::WaylandClient AND TARGET Qt6::WaylandClientPrivate AND TARGET PkgConfig::LERP_WAYLAND_CLIENT
-   AND LERP_WAYLAND_SCANNER AND LERP_QT_WAYLAND_SCANNER)
+if(TARGET PkgConfig::WAYLAND_CLIENT AND WAYLAND_SCANNER)
   set(GEN_WL_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/wayland")
   file(MAKE_DIRECTORY "${GEN_WL_DIR}")
 
-  foreach(_wl_proto IN ITEMS xdg-shell wlr-layer-shell-unstable-v1)
-    set(_wl_xml "${CMAKE_CURRENT_SOURCE_DIR}/protocols/${_wl_proto}.xml")
-    set(_wl_c_hdr "${GEN_WL_DIR}/wayland-${_wl_proto}-client-protocol.h")
-    set(_wl_c_src "${GEN_WL_DIR}/wayland-${_wl_proto}-protocol.c")
-    add_custom_command(
-      OUTPUT "${_wl_c_hdr}"
-      COMMAND "${LERP_WAYLAND_SCANNER}" client-header "${_wl_xml}" "${_wl_c_hdr}"
-      DEPENDS "${_wl_xml}"
-      COMMENT "wayland-scanner: generating client-header for ${_wl_proto}"
-    )
-    add_custom_command(
-      OUTPUT "${_wl_c_src}"
-      COMMAND "${LERP_WAYLAND_SCANNER}" private-code "${_wl_xml}" "${_wl_c_src}"
-      DEPENDS "${_wl_xml}"
-      COMMENT "wayland-scanner: generating private-code for ${_wl_proto}"
-    )
-    list(APPEND LERP_LAYER_SHELL_SOURCES "${_wl_c_hdr}" "${_wl_c_src}")
-  endforeach()
+  # Public C client protocol for lerp-blur-v1
+  set(_blur_xml "${CMAKE_CURRENT_SOURCE_DIR}/protocols/lerp-blur-v1.xml")
+  set(_blur_hdr "${GEN_WL_DIR}/wayland-lerp-blur-v1-client-protocol.h")
+  set(_blur_src "${GEN_WL_DIR}/wayland-lerp-blur-v1-protocol.c")
+  add_custom_command(
+    OUTPUT "${_blur_hdr}"
+    COMMAND "${WAYLAND_SCANNER}" client-header "${_blur_xml}" "${_blur_hdr}"
+    DEPENDS "${_blur_xml}"
+    COMMENT "wayland-scanner: generating client-header for lerp-blur-v1"
+  )
+  add_custom_command(
+    OUTPUT "${_blur_src}"
+    COMMAND "${WAYLAND_SCANNER}" private-code "${_blur_xml}" "${_blur_src}"
+    DEPENDS "${_blur_xml}"
+    COMMENT "wayland-scanner: generating private-code for lerp-blur-v1"
+  )
+  list(APPEND BLUR_WAYLAND_SOURCES "${_blur_hdr}" "${_blur_src}")
 
+  if(TARGET Qt6::WaylandClient AND TARGET Qt6::WaylandClientPrivate AND QT_WAYLAND_SCANNER)
+    set(LERP_HAS_LAYER_SHELL_SUPPORT ON)
+    foreach(_wl_proto IN ITEMS xdg-shell wlr-layer-shell-unstable-v1)
+      set(_wl_xml "${CMAKE_CURRENT_SOURCE_DIR}/protocols/${_wl_proto}.xml")
+      set(_wl_c_hdr "${GEN_WL_DIR}/wayland-${_wl_proto}-client-protocol.h")
+      set(_wl_c_src "${GEN_WL_DIR}/wayland-${_wl_proto}-protocol.c")
+      add_custom_command(
+        OUTPUT "${_wl_c_hdr}"
+        COMMAND "${WAYLAND_SCANNER}" client-header "${_wl_xml}" "${_wl_c_hdr}"
+        DEPENDS "${_wl_xml}"
+        COMMENT "wayland-scanner: generating client-header for ${_wl_proto}"
+      )
+      add_custom_command(
+        OUTPUT "${_wl_c_src}"
+        COMMAND "${WAYLAND_SCANNER}" private-code "${_wl_xml}" "${_wl_c_src}"
+        DEPENDS "${_wl_xml}"
+        COMMENT "wayland-scanner: generating private-code for ${_wl_proto}"
+      )
+      list(APPEND SHIM_WAYLAND_SOURCES "${_wl_c_hdr}" "${_wl_c_src}")
+    endforeach()
+  endif()
+endif()
+
+if(LERP_HAS_LAYER_SHELL_SUPPORT)
   set(_ls_xml "${CMAKE_CURRENT_SOURCE_DIR}/protocols/wlr-layer-shell-unstable-v1.xml")
   set(_ls_qhdr "${GEN_WL_DIR}/qwayland-wlr-layer-shell-unstable-v1.h")
   set(_ls_qsrc "${GEN_WL_DIR}/qwayland-wlr-layer-shell-unstable-v1.cpp")
   add_custom_command(
     OUTPUT "${_ls_qhdr}"
-    COMMAND "${LERP_QT_WAYLAND_SCANNER}" client-header "${_ls_xml}" > "${_ls_qhdr}"
+    COMMAND "${QT_WAYLAND_SCANNER}" client-header "${_ls_xml}" > "${_ls_qhdr}"
     DEPENDS "${_ls_xml}" "${GEN_WL_DIR}/wayland-wlr-layer-shell-unstable-v1-client-protocol.h" "${GEN_WL_DIR}/wayland-xdg-shell-client-protocol.h"
     COMMENT "qtwaylandscanner: generating C++ header for wlr-layer-shell-unstable-v1"
   )
   add_custom_command(
     OUTPUT "${_ls_qsrc}"
-    COMMAND "${LERP_QT_WAYLAND_SCANNER}" client-code "${_ls_xml}" > "${_ls_qsrc}"
+    COMMAND "${QT_WAYLAND_SCANNER}" client-code "${_ls_xml}" > "${_ls_qsrc}"
     DEPENDS "${_ls_xml}" "${_ls_qhdr}"
     COMMENT "qtwaylandscanner: generating C++ code for wlr-layer-shell-unstable-v1"
   )
-  list(APPEND LERP_LAYER_SHELL_SOURCES "${_ls_qhdr}" "${_ls_qsrc}")
-  set(LERP_HAS_LAYER_SHELL_SUPPORT ON)
+  list(APPEND SHIM_WAYLAND_SOURCES "${_ls_qhdr}" "${_ls_qsrc}")
+  set_source_files_properties("${_ls_qsrc}" PROPERTIES COMPILE_OPTIONS "-Wno-shadow")
 endif()
 
-# 1. liblerpkit.so: Pure C++23 Desktop UI Toolkit & SharedRhi Foundation
-add_library(lerpkit SHARED
+# Qt private runtime adapter (LayerShell + SharedRenderLoop) isolated from liblerpkit.so.
+add_library(lerpkit-qt-shim SHARED
+  ${SHIM_WAYLAND_SOURCES}
+  "${LERPKIT_RUNTIME_DIR}/SharedRenderLoop.hpp"
+  "${LERPKIT_RUNTIME_DIR}/SharedRenderLoopApi.hpp"
+  "${LERPKIT_RUNTIME_DIR}/SharedRenderLoop.cpp"
+  "${LERPKIT_RUNTIME_DIR}/LayerShell.hpp"
+  "${LERPKIT_RUNTIME_DIR}/LayerShell.cpp"
+)
+set_target_properties(lerpkit-qt-shim PROPERTIES
+  AUTOMOC ON
+  VERSION ${PROJECT_VERSION}
+  SOVERSION 1
+)
+target_compile_features(lerpkit-qt-shim PUBLIC cxx_std_23)
+target_include_directories(lerpkit-qt-shim
+  PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/wayland"
+    "${LERPKIT_RUNTIME_DIR}"
+)
+target_link_libraries(lerpkit-qt-shim
+  PRIVATE Qt6::Core Qt6::Gui Qt6::GuiPrivate Qt6::Quick Qt6::QuickPrivate
+)
+if(TARGET Qt6::WaylandClient AND TARGET Qt6::WaylandClientPrivate)
+  target_compile_definitions(lerpkit-qt-shim PRIVATE LERP_HAS_QT_WAYLAND_PRIVATE=1)
+  target_link_libraries(lerpkit-qt-shim PRIVATE Qt6::WaylandClient Qt6::WaylandClientPrivate)
+endif()
+if(TARGET PkgConfig::WAYLAND_CLIENT)
+  target_link_libraries(lerpkit-qt-shim PRIVATE PkgConfig::WAYLAND_CLIENT)
+endif()
+if(LERP_HAS_LAYER_SHELL_SUPPORT)
+  target_compile_definitions(lerpkit-qt-shim PRIVATE LERP_HAS_LAYER_SHELL=1)
+endif()
+lerp_apply_hardening(lerpkit-qt-shim ALLOW_UNUSED_PARAM NO_QT_STRICT)
+
+# liblerpkit.so: Desktop UI toolkit library
+set(LERPKIT_PUBLIC_HEADERS
   include/lerp/kit/LerpKit.hpp
   include/lerp/kit/LiquidGlass.hpp
   include/lerp/kit/Components.hpp
   include/lerp/kit/Widgets.hpp
   include/lerp/kit/AppEntry.hpp
   include/lerp/kit/AppSettings.hpp
+  include/lerp/kit/ShellSurface.hpp
   "${GEN_ICON_HDR}"
+  include/lerp/kit/Motion.hpp
+  include/lerp/kit/Glass.hpp
+  include/lerp/kit/Glyphs.hpp
+  include/lerp/kit/Layout.hpp
+  include/lerp/kit/Reactive.hpp
+  include/lerp/kit/Declarative.hpp
+  include/lerp/kit/DeclarativeWidgets.hpp
+  include/lerp/kit/UI.hpp
+  include/lerp/kit/ShellControls.hpp
+  include/lerp/kit/Safety.hpp
+)
+add_library(lerpkit SHARED
+  ${LERPKIT_PUBLIC_HEADERS}
   "${GEN_ICON_CPP}"
-  "${GEN_LIQUID_SHADER_HDR}"
-  ${LERP_LAYER_SHELL_SOURCES}
+  ${BLUR_WAYLAND_SOURCES}
   src/AppSettings.cpp
   src/Theme.cpp
+  src/TextAtlas.hpp
+  src/TextAtlas.cpp
+  src/PublicPrimitives.hpp
+  src/PublicPrimitives.cpp
   src/Primitives.cpp
   src/FlexItem.cpp
+  src/Layout.cpp
   src/CoreControls.cpp
   src/Scrolling.cpp
   src/Window.cpp
   src/WindowOverlays.cpp
+  src/ShellSurface.cpp
+  src/KitMotion.cpp
+  src/BackdropBlur.cpp
+  src/GlassSurface.cpp
+  src/SystemGlyph.cpp
+  src/ShellControls.cpp
   src/PrivateHelpers.hpp
   src/ContinuousRect.hpp
   src/ContinuousRect.cpp
@@ -147,12 +242,13 @@ add_library(lerpkit SHARED
   src/MotionAndShadow.cpp
   src/IconThemeEngine.hpp
   src/IconThemeEngine.cpp
-  "${LERPKIT_RUNTIME_DIR}/SharedRenderLoop.hpp"
-  "${LERPKIT_RUNTIME_DIR}/SharedRenderLoop.cpp"
   "${LERPKIT_RUNTIME_DIR}/WaylandAppId.hpp"
   "${LERPKIT_RUNTIME_DIR}/WaylandAppId.cpp"
-  "${LERPKIT_RUNTIME_DIR}/LayerShell.hpp"
-  "${LERPKIT_RUNTIME_DIR}/LayerShell.cpp"
+)
+qt_add_resources(lerpkit "lerpkit_shaders"
+  PREFIX "/lerpkit/shaders"
+  BASE "${GEN_SHADER_DIR}"
+  FILES ${LERPKIT_QSB_FILES}
 )
 add_library(Lerp::Kit ALIAS lerpkit)
 set_target_properties(lerpkit PROPERTIES
@@ -175,17 +271,15 @@ target_include_directories(lerpkit
 )
 target_link_libraries(lerpkit
   PUBLIC  Qt6::Core Qt6::Gui Qt6::Quick
-  PRIVATE Qt6::CorePrivate Qt6::GuiPrivate Qt6::QuickPrivate Qt6::DBus
+  PRIVATE Qt6::DBus lerpkit-qt-shim
 )
-if(TARGET Qt6::WaylandClient AND TARGET Qt6::WaylandClientPrivate)
-  target_compile_definitions(lerpkit PRIVATE LERP_HAS_QT_WAYLAND_PRIVATE=1)
-  target_link_libraries(lerpkit PRIVATE Qt6::WaylandClient Qt6::WaylandClientPrivate)
+if(TARGET PkgConfig::WAYLAND_CLIENT)
+  target_link_libraries(lerpkit PRIVATE PkgConfig::WAYLAND_CLIENT)
+  if(WAYLAND_SCANNER)
+    target_compile_definitions(lerpkit PRIVATE LERP_HAS_BLUR_PROTOCOL=1)
+  endif()
 endif()
-if(LERP_HAS_LAYER_SHELL_SUPPORT)
-  target_compile_definitions(lerpkit PRIVATE LERP_HAS_LAYER_SHELL=1)
-  target_link_libraries(lerpkit PRIVATE PkgConfig::LERP_WAYLAND_CLIENT)
-endif()
-target_compile_options(lerpkit PRIVATE -Wall -Wextra -Wno-unused-parameter -O2)
+lerp_apply_hardening(lerpkit ALLOW_UNUSED_PARAM)
 
 # 2. Pre-warmed SharedRhi + Landlock Standby Pool, Worker, Launcher & Thumb
 add_executable(lerpkit-worker
@@ -195,19 +289,19 @@ add_executable(lerpkit-worker
 )
 target_include_directories(lerpkit-worker PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${LERPKIT_RUNTIME_DIR}")
 target_link_libraries(lerpkit-worker PRIVATE lerpkit Qt6::Network Qt6::DBus ${CMAKE_DL_LIBS})
-target_compile_options(lerpkit-worker PRIVATE -Wall -Wextra -O2)
+lerp_apply_hardening(lerpkit-worker)
 
 add_executable(lerpkit-pool
   src/main_lerpkit_pool.cpp
 )
-target_include_directories(lerpkit-pool PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_compile_options(lerpkit-pool PRIVATE -Wall -Wextra -O2)
+target_include_directories(lerpkit-pool PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+lerp_apply_hardening(lerpkit-pool NO_QT_STRICT)
 
 add_executable(lerpkit-launch
   src/main_lerpkit_launch.cpp
 )
-target_include_directories(lerpkit-launch PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_compile_options(lerpkit-launch PRIVATE -Wall -Wextra -O2)
+target_include_directories(lerpkit-launch PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+lerp_apply_hardening(lerpkit-launch NO_QT_STRICT)
 
 add_executable(lerp-thumb-worker
   "${LERPKIT_RUNTIME_DIR}/main_thumb_worker.cpp"
@@ -216,15 +310,15 @@ add_executable(lerp-thumb-worker
 )
 target_include_directories(lerp-thumb-worker PRIVATE "${LERPKIT_RUNTIME_DIR}")
 target_link_libraries(lerp-thumb-worker PRIVATE Qt6::Core Qt6::Gui)
-if(TARGET PkgConfig::LERP_THUMB_FFMPEG)
+if(TARGET PkgConfig::THUMB_FFMPEG)
   target_compile_definitions(lerp-thumb-worker PRIVATE LERP_THUMB_HAS_FFMPEG=1)
-  target_link_libraries(lerp-thumb-worker PRIVATE PkgConfig::LERP_THUMB_FFMPEG)
+  target_link_libraries(lerp-thumb-worker PRIVATE PkgConfig::THUMB_FFMPEG)
 endif()
-if(TARGET PkgConfig::LERP_THUMB_POPPLER)
+if(TARGET PkgConfig::THUMB_POPPLER)
   target_compile_definitions(lerp-thumb-worker PRIVATE LERP_THUMB_HAS_POPPLER=1)
-  target_link_libraries(lerp-thumb-worker PRIVATE PkgConfig::LERP_THUMB_POPPLER)
+  target_link_libraries(lerp-thumb-worker PRIVATE PkgConfig::THUMB_POPPLER)
 endif()
-target_compile_options(lerp-thumb-worker PRIVATE -Wall -Wextra -O2)
+lerp_apply_hardening(lerp-thumb-worker)
 
 # 3. Optional SDK Showcase Example
 if(LERPKIT_BUILD_SHOWCASE)
@@ -244,22 +338,42 @@ if(LERPKIT_BUILD_TESTS)
   )
   target_include_directories(tst_sandbox PRIVATE "${LERPKIT_RUNTIME_DIR}")
   target_link_libraries(tst_sandbox PRIVATE pthread)
-  target_compile_options(tst_sandbox PRIVATE -Wall -Wextra -O2)
+  lerp_apply_hardening(tst_sandbox NO_QT_STRICT)
+  target_compile_options(tst_sandbox PRIVATE -UNDEBUG)
   add_test(NAME sandbox COMMAND tst_sandbox)
+
+  add_executable(tst_safety tests/tst_safety.cpp)
+  target_link_libraries(tst_safety PRIVATE Lerp::Kit)
+  lerp_apply_hardening(tst_safety)
+  target_compile_options(tst_safety PRIVATE -UNDEBUG)
+  add_test(NAME safety COMMAND tst_safety)
 
   add_executable(tst_widgets tests/tst_widgets.cpp)
   target_link_libraries(tst_widgets PRIVATE Lerp::Kit)
-  target_compile_options(tst_widgets PRIVATE -Wall -Wextra -O2)
+  lerp_apply_hardening(tst_widgets)
+  target_compile_options(tst_widgets PRIVATE -UNDEBUG)
   add_test(NAME widgets COMMAND tst_widgets)
+
+  add_executable(tst_shell_surface tests/tst_shell_surface.cpp)
+  target_link_libraries(tst_shell_surface PRIVATE Lerp::Kit)
+  lerp_apply_hardening(tst_shell_surface)
+  target_compile_options(tst_shell_surface PRIVATE -UNDEBUG)
+  add_test(NAME shell_surface COMMAND tst_shell_surface)
+
+  add_executable(tst_declarative tests/tst_declarative.cpp)
+  target_link_libraries(tst_declarative PRIVATE Lerp::Kit)
+  lerp_apply_hardening(tst_declarative)
+  target_compile_options(tst_declarative PRIVATE -UNDEBUG)
+  add_test(NAME declarative COMMAND tst_declarative)
 endif()
 
-# 5. Install SDK Library, Headers, CMake Package Config & Runtime Binaries
-install(TARGETS lerpkit
+# 5. Install SDK Library, Qt Private Shim, Headers, CMake Package Config & Runtime Binaries
+install(TARGETS lerpkit lerpkit-qt-shim
   EXPORT LerpKitTargets
   LIBRARY DESTINATION lib
 )
-install(DIRECTORY include/lerp DESTINATION include)
-install(FILES "${GEN_ICON_HDR}" DESTINATION include/lerp/kit)
+install(FILES ${LERPKIT_PUBLIC_HEADERS} DESTINATION include/lerp/kit)
+install(DIRECTORY include/lerp/kit/ui DESTINATION include/lerp/kit FILES_MATCHING PATTERN "*.hpp")
 install(TARGETS lerpkit-pool lerpkit-worker lerpkit-launch lerp-thumb-worker RUNTIME DESTINATION bin)
 install(FILES lerpkit-pool.service DESTINATION share/systemd/user)
 
@@ -281,6 +395,7 @@ install(EXPORT LerpKitTargets
 install(FILES
   "${CMAKE_CURRENT_BINARY_DIR}/LerpKitConfig.cmake"
   "${CMAKE_CURRENT_BINARY_DIR}/LerpKitConfigVersion.cmake"
+  cmake/LerpKitHardening.cmake
   cmake/LerpKitAppHelper.cmake
   DESTINATION lib/cmake/LerpKit
 )

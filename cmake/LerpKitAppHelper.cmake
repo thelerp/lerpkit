@@ -3,8 +3,10 @@
 # standalone executable, launcher symlink (bin/lerp-<name>), and .desktop entry.
 
 include_guard(GLOBAL)
+include("${CMAKE_CURRENT_LIST_DIR}/LerpKitHardening.cmake")
 
 option(LERPKIT_BUILD_STANDALONE "Build standalone executable alongside dlopen plugin" OFF)
+option(LERPKIT_ENABLE_PCH "Enable precompiled <lerp/kit/UI.hpp> headers for LerpKit app targets" ON)
 
 function(lerpkit_add_app name)
   cmake_parse_arguments(A
@@ -23,7 +25,7 @@ function(lerpkit_add_app name)
       set_target_properties(lerp-core-${name} PROPERTIES AUTOMOC ON)
     endif()
     target_include_directories(lerp-core-${name} PUBLIC ${A_INCLUDES})
-    target_compile_options(lerp-core-${name} PRIVATE -O2)
+    lerp_apply_hardening(lerp-core-${name} ALLOW_UNUSED_PARAM)
     if(A_EXTRA_LIBS)
       target_link_libraries(lerp-core-${name} PUBLIC ${A_EXTRA_LIBS})
     endif()
@@ -40,7 +42,10 @@ function(lerpkit_add_app name)
   target_compile_definitions(lerpkit-${name} PRIVATE LERPKIT_PLUGIN=1)
   target_include_directories(lerpkit-${name} PRIVATE ${A_INCLUDES})
   target_link_libraries(lerpkit-${name} PRIVATE Lerp::Kit ${core_libs} ${A_EXTRA_LIBS})
-  target_compile_options(lerpkit-${name} PRIVATE -Wall -Wextra -O2)
+  if(LERPKIT_ENABLE_PCH)
+    target_precompile_headers(lerpkit-${name} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:<lerp/kit/UI.hpp>>")
+  endif()
+  lerp_apply_hardening(lerpkit-${name} ALLOW_UNUSED_PARAM)
   set_target_properties(lerpkit-${name} PROPERTIES
     BUILD_WITH_INSTALL_RPATH ON
     INSTALL_RPATH "${_rpath}"
@@ -52,7 +57,10 @@ function(lerpkit_add_app name)
     target_compile_features(lerp-${name}-compiled PRIVATE cxx_std_23)
     target_include_directories(lerp-${name}-compiled PRIVATE ${A_INCLUDES})
     target_link_libraries(lerp-${name}-compiled PRIVATE Lerp::Kit ${core_libs} ${A_EXTRA_LIBS})
-    target_compile_options(lerp-${name}-compiled PRIVATE -Wall -Wextra -O2)
+    if(LERPKIT_ENABLE_PCH)
+      target_precompile_headers(lerp-${name}-compiled PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:<lerp/kit/UI.hpp>>")
+    endif()
+    lerp_apply_hardening(lerp-${name}-compiled ALLOW_UNUSED_PARAM)
     set_target_properties(lerp-${name}-compiled PROPERTIES
       BUILD_WITH_INSTALL_RPATH ON
       INSTALL_RPATH "${_rpath}"
