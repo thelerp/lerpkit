@@ -1,7 +1,9 @@
 #pragma once
 
+#include "lerp/kit/Layout.hpp"
 #include "lerp/kit/LiquidGlass.hpp"
 #include "lerp/kit/LucideIcons.hpp"
+#include "lerp/kit/ShellSurface.hpp"
 
 #include <QColor>
 #include <QEasingCurve>
@@ -292,6 +294,71 @@ void revealWidth(FlexItem* item, bool show, qreal targetWidth, QQuickItem* divid
 void fadeVisible(QQuickItem* item, bool show, int durationMs = 155, qreal scaleFrom = 1.0,
                  std::function<void()> onDone = {});
 void fadeIn(QQuickItem* item, int durationMs = 150, qreal scaleFrom = 0.992);
+
+// Typed, lifetime-safe scalar animation helpers (no manual QPointer / Motion::stop boilerplate).
+template <typename ObjT, typename Fn>
+  requires std::derived_from<ObjT, QObject> && std::invocable<Fn&, ObjT*, qreal>
+inline void to(ObjT* target, const char* tag, qreal from, qreal toVal, int durationMs,
+               QEasingCurve::Type easing, Fn&& onStep, std::function<void()> onDone = {}) {
+  if (!target) return;
+  QPointer<ObjT> guard(target);
+  animateScalar(
+      target, tag ? tag : "motion_to", from, toVal, durationMs, easing,
+      [guard, step = std::forward<Fn>(onStep)](qreal v) mutable {
+        if (auto* raw = guard.data()) std::invoke(step, raw, v);
+      },
+      std::move(onDone));
+}
+
+template <typename ObjT>
+  requires std::derived_from<ObjT, QObject>
+inline void to(ObjT* target, qreal (ObjT::*getter)() const, void (ObjT::*setter)(qreal),
+               qreal toVal, int durationMs = 180,
+               QEasingCurve::Type easing = QEasingCurve::OutCubic,
+               const char* tag = "motion_to", std::function<void()> onDone = {}) {
+  if (!target || !getter || !setter) return;
+  const qreal fromVal = (target->*getter)();
+  to(target, tag, fromVal, toVal, durationMs, easing,
+     [setter](ObjT* raw, qreal v) { (raw->*setter)(v); }, std::move(onDone));
+}
+
+template <typename ObjT>
+  requires std::derived_from<ObjT, QObject>
+inline void to(ObjT* target, void (ObjT::*setter)(qreal), qreal fromVal, qreal toVal,
+               int durationMs = 180, QEasingCurve::Type easing = QEasingCurve::OutCubic,
+               const char* tag = "motion_to", std::function<void()> onDone = {}) {
+  if (!target || !setter) return;
+  to(target, tag, fromVal, toVal, durationMs, easing,
+     [setter](ObjT* raw, qreal v) { (raw->*setter)(v); }, std::move(onDone));
+}
+
+inline void toOpacity(QQuickItem* item, qreal toVal, int durationMs = 160,
+                      QEasingCurve::Type easing = QEasingCurve::OutCubic,
+                      std::function<void()> onDone = {}) {
+  to(item, &QQuickItem::opacity, &QQuickItem::setOpacity, toVal, durationMs, easing,
+     "motion_opacity", std::move(onDone));
+}
+
+inline void toScale(QQuickItem* item, qreal toVal, int durationMs = 180,
+                    QEasingCurve::Type easing = QEasingCurve::OutCubic,
+                    std::function<void()> onDone = {}) {
+  to(item, &QQuickItem::scale, &QQuickItem::setScale, toVal, durationMs, easing,
+     "motion_scale", std::move(onDone));
+}
+
+inline void toX(QQuickItem* item, qreal toVal, int durationMs = 180,
+                QEasingCurve::Type easing = QEasingCurve::OutCubic,
+                std::function<void()> onDone = {}) {
+  to(item, &QQuickItem::x, &QQuickItem::setX, toVal, durationMs, easing,
+     "motion_x", std::move(onDone));
+}
+
+inline void toY(QQuickItem* item, qreal toVal, int durationMs = 180,
+                QEasingCurve::Type easing = QEasingCurve::OutCubic,
+                std::function<void()> onDone = {}) {
+  to(item, &QQuickItem::y, &QQuickItem::setY, toVal, durationMs, easing,
+     "motion_y", std::move(onDone));
+}
 } // namespace Motion
 
 // HiDPI GPU-Atlased Lucide Vector Icon
@@ -338,14 +405,15 @@ struct DragPayload {
   bool allowMove = true;
 };
 
-class FlexItem : public QQuickItem {
+class FlexItem : public LayoutContainerBase {
   Q_OBJECT
 public:
   explicit FlexItem(FlexDirection dir, QQuickItem* parent = nullptr);
+  ~FlexItem() override;
 
+  void setDirection(FlexDirection dir);
+  [[nodiscard]] FlexDirection direction() const noexcept { return m_dir; }
   void setSpacing(qreal gap);
-  void setPadding(qreal all);
-  void setPadding(qreal vertical, qreal horizontal);
   void setAlign(FlexAlign align);
   void setJustify(FlexJustify justify);
   void setBackground(ColorRole role, qreal radius = 0.0);
@@ -366,11 +434,6 @@ public:
   [[nodiscard]] GlassStyle glassStyle() const noexcept { return m_glassStyle; }
   void setBorder(ColorRole role, qreal width = 1.0);
   void setCustomBorder(const QColor& color, qreal width = 1.0);
-  void setMinHeight(qreal h);
-  void setFixedWidth(qreal w);
-  void setFixedHeight(qreal h);
-  [[nodiscard]] qreal fixedWidth() const noexcept { return m_fixedWidth; }
-  [[nodiscard]] qreal fixedHeight() const noexcept { return m_fixedHeight; }
   void setVisibleInLayout(bool visible);
   void setOnClick(std::function<void()> cb);
   void setOnClickEx(std::function<void(Qt::KeyboardModifiers, Qt::MouseButton)> cb);
@@ -383,16 +446,16 @@ public:
   void resetHover();
 
   void addChild(QQuickItem* child, qreal flexGrow = 0.0);
+  void addChild(QQuickItem* child, qreal flexGrow, FlexAlign alignSelf);
   void removeChild(QQuickItem* child);
   void clearChildren();
 
-  void markLayoutDirty();
-  void relayout(bool force = false);
+  void relayout(bool force = false) override;
 
 protected:
   void geometryChange(const QRectF& newGeometry, const QRectF& oldGeometry) override;
-  void itemChange(ItemChange change, const ItemChangeData& value) override;
   void updatePolish() override;
+  void onChildItemRemoved(QQuickItem* child) override;
   void dragEnterEvent(QDragEnterEvent* ev) override;
   void dragMoveEvent(QDragMoveEvent* ev) override;
   void dragLeaveEvent(QDragLeaveEvent* ev) override;
@@ -413,13 +476,6 @@ private:
   FlexAlign m_align = FlexAlign::Stretch;
   FlexJustify m_justify = FlexJustify::Start;
   qreal m_gap = 0.0;
-  qreal m_padV = 0.0;
-  qreal m_padH = 0.0;
-  qreal m_minHeight = 0.0;
-  qreal m_fixedWidth = 0.0;
-  qreal m_fixedHeight = 0.0;
-  bool m_layoutDirty = true;
-  bool m_inArrange = false;
 
   QQuickItem* m_bgRect = nullptr;
   LiquidGlassSurface* m_glassBg = nullptr;
@@ -450,6 +506,11 @@ private:
   struct Entry {
     QQuickItem* item = nullptr;
     qreal grow = 0.0;
+    bool hasAlignSelf = false;
+    FlexAlign alignSelf = FlexAlign::Stretch;
+    QMetaObject::Connection visConn;
+    QMetaObject::Connection iwConn;
+    QMetaObject::Connection ihConn;
   };
   std::vector<Entry> m_entries;
 };
@@ -476,6 +537,7 @@ public:
 
   void setText(const QString& text);
   void setText(const std::string& text) { setText(QString::fromStdString(text)); }
+  [[nodiscard]] const QString& text() const noexcept { return m_cachedText; }
   void setFontSize(int px);
   void setFontWeight(QFont::Weight weight);
   void setOpticalSize(float opsz);
@@ -513,6 +575,7 @@ public:
 
   void setText(const QString& text);
   void setText(const std::string& text) { setText(QString::fromStdString(text)); }
+  [[nodiscard]] const QString& text() const noexcept { return m_text; }
   void setIcon(IconId id);
   void setIconSize(qreal px);
   void setFontSize(int px);
@@ -613,6 +676,10 @@ public:
   void setCornerCurve(CornerCurve curve);
   void setControlHeight(qreal h);
   void setFixedWidth(qreal w);
+  void setBorderless(bool borderless);
+  void setFontSize(int px);
+  void setCustomTextColor(const QColor& color);
+  void setCustomPlaceholderColor(const QColor& color);
   void focusInput();
   void clearFocus();
   [[nodiscard]] bool isFocused() const noexcept { return m_focused; }
@@ -637,6 +704,9 @@ private:
   Button* m_clearBtn = nullptr;
   QQuickItem* m_clickFocus = nullptr;
   bool m_focused = false;
+  bool m_borderless = false;
+  QColor m_customTextColor;
+  QColor m_customPlaceholderColor;
   std::function<void(const QString&)> m_onTextChanged;
   std::function<void()> m_onAccepted;
   std::function<bool(int, Qt::KeyboardModifiers)> m_onKeyPressed;
@@ -648,6 +718,7 @@ public:
   explicit UsageBar(QQuickItem* parent = nullptr);
 
   void setValue(double ratio01);
+  [[nodiscard]] double value() const noexcept { return m_value; }
   void setColorRole(ColorRole role);
   void setTrackRole(ColorRole role);
   void setBarHeight(qreal h);
@@ -723,6 +794,9 @@ public:
   void setContentPadding(qreal vertical, qreal horizontal);
   void setContentSpacing(qreal gap);
   void scrollToTop();
+  [[nodiscard]] qreal contentY() const;
+  void setContentY(qreal y);
+  void ensureRangeVisible(qreal top, qreal bottom, qreal margin = 0.0);
   void syncContentGeometry();
 
 private:
@@ -911,7 +985,7 @@ private:
   qreal m_dragStartSize = 240.0;
 };
 
-// ImageView (HiDPI GPU QSGImageNode, Zero QQmlEngine)
+// ImageView (HiDPI GPU QSGImageNode)
 enum class ImageFit { Contain, Cover, Stretch };
 
 class ImageView final : public QQuickItem {
@@ -1033,29 +1107,16 @@ private:
   std::vector<std::unique_ptr<VirtualRow>> m_freePool;
 };
 
-// Native Wayland Layer-Shell Overlay Config (zwlr_layer_shell_v1)
-enum class LayerPlane { Background = 0, Bottom = 1, Top = 2, Overlay = 3 };
-enum class LayerKeyboard { None = 0, Exclusive = 1, OnDemand = 2 };
+// Native Wayland Layer-Shell Overlay Config (canonical definition in ShellSurface.hpp)
+using LayerShellConfig = LayerSurfaceConfig;
 
-struct LayerShellConfig {
-  bool enabled = false;
-  QString layerNamespace;
-  QString screenName;
-  LayerPlane layer = LayerPlane::Overlay;
-  bool anchorTop = true;
-  bool anchorBottom = true;
-  bool anchorLeft = true;
-  bool anchorRight = true;
-  int exclusiveZone = -1;
-  int marginTop = 0;
-  int marginBottom = 0;
-  int marginLeft = 0;
-  int marginRight = 0;
-  LayerKeyboard keyboard = LayerKeyboard::Exclusive;
-  QSize explicitSize;
-};
+inline LayerShellConfig defaultWindowLayerShell() noexcept {
+  LayerShellConfig c;
+  c.keyboard = LayerKeyboard::Exclusive;
+  return c;
+}
 
-// Native Lerp CSD Window (8-Edge Resize, OverlayLayer, Modal Result, Zero QQmlEngine)
+// Native Lerp CSD Window (8-Edge Resize, OverlayLayer, Modal Result)
 struct WindowConfig {
   QString title = QStringLiteral("Lerp");
   QString appId = QStringLiteral("org.lerp.App");
@@ -1070,7 +1131,7 @@ struct WindowConfig {
   bool showMinimize = true;
   bool showMaximize = true;
   ColorRole frameBgRole = ColorRole::WindowBg;
-  LayerShellConfig layerShell;
+  LayerShellConfig layerShell = defaultWindowLayerShell();
 };
 
 enum class ToastTone { Neutral, Success, Warning, Danger };

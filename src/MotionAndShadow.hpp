@@ -21,7 +21,7 @@ enum class ShadowLevel {
   Toast,   // Floating bottom toast pill
 };
 
-// Pure C++23 9-slice analytical Gaussian drop shadow (1 GPU draw call, 0 FBOs, 0 QML).
+// 9-slice analytical Gaussian drop shadow (1 GPU draw call, no FBO).
 class DropShadowItem final : public QQuickItem {
   Q_OBJECT
 public:

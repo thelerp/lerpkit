@@ -10,8 +10,6 @@
 #include <QSGTextureMaterial>
 #include <QVariantAnimation>
 
-#include <private/qquickrectangle_p.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -195,16 +193,16 @@ public:
     markDirty(QSGNode::DirtyMaterial);
   }
 
-  void updateNineSlice(qreal w, qreal h, int patchSide, int borderPx) {
-    if (w <= 0.0 || h <= 0.0 || patchSide <= 0) return;
-    const qreal bx = std::min<qreal>(static_cast<qreal>(borderPx), w * 0.5);
-    const qreal by = std::min<qreal>(static_cast<qreal>(borderPx), h * 0.5);
+  void updateNineSlice(qreal w, qreal h, int sidePx, int insetPx) {
+    if (w <= 0.0 || h <= 0.0 || sidePx <= 0) return;
+    const qreal bx = std::min<qreal>(static_cast<qreal>(insetPx), w * 0.5);
+    const qreal by = std::min<qreal>(static_cast<qreal>(insetPx), h * 0.5);
 
     const float xs[4] = {0.0f, static_cast<float>(bx), static_cast<float>(w - bx), static_cast<float>(w)};
     const float ys[4] = {0.0f, static_cast<float>(by), static_cast<float>(h - by), static_cast<float>(h)};
 
-    const float uB = std::clamp(static_cast<float>(bx) / static_cast<float>(patchSide), 0.0f, 0.5f);
-    const float vB = std::clamp(static_cast<float>(by) / static_cast<float>(patchSide), 0.0f, 0.5f);
+    const float uB = std::clamp(static_cast<float>(bx) / static_cast<float>(sidePx), 0.0f, 0.5f);
+    const float vB = std::clamp(static_cast<float>(by) / static_cast<float>(sidePx), 0.0f, 0.5f);
     const QRectF sub = m_tex ? m_tex->normalizedTextureSubRect() : QRectF(0.0, 0.0, 1.0, 1.0);
     const float uMin = static_cast<float>(sub.left());
     const float uSpan = static_cast<float>(sub.width());
@@ -415,7 +413,11 @@ void animateScalar(QObject* owner, const char* tag, qreal from, qreal to, int du
   });
 
   if (onStep) onStep(from);
-  anim->start();
+  // Guard against onStep(from) re-entrantly stopping/replacing this animation or destroying owner.
+  const auto& reg = animRegistry();
+  if (safeOwner && reg.find(key) != reg.end() && reg.at(key) == anim) {
+    anim->start();
+  }
 }
 
 void animateSpring(QObject* owner, const char* tag, int durationMs, qreal dampingRatio, qreal stiffness,
@@ -493,9 +495,6 @@ qreal detectItemCornerRadius(const QQuickItem* item, qreal fallback) {
     const qreal m = std::max({rr.topLeft, rr.topRight, rr.bottomRight, rr.bottomLeft});
     return m > 0.0 ? m : fallback;
   }
-  if (auto* r = qobject_cast<const QQuickRectangle*>(item)) {
-    return r->radius() > 0.0 ? r->radius() : fallback;
-  }
   const auto kids = item->childItems();
   for (const QQuickItem* kid : kids) {
     if (auto* cr = dynamic_cast<const ContinuousRect*>(kid)) {
@@ -504,9 +503,6 @@ qreal detectItemCornerRadius(const QQuickItem* item, qreal fallback) {
         const qreal m = std::max({rr.topLeft, rr.topRight, rr.bottomRight, rr.bottomLeft});
         if (m > 0.0) return m;
       }
-    }
-    if (auto* r = qobject_cast<const QQuickRectangle*>(kid)) {
-      if (r->z() < 0.0 && r->radius() > 0.0) return r->radius();
     }
   }
   return fallback;
