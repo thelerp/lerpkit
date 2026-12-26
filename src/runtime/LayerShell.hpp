@@ -1,32 +1,29 @@
 #pragma once
 
-#include <QSize>
+#include "lerp/kit/ShellSurface.hpp"
+
+#include <QRegion>
 #include <QString>
 
 class QWindow;
+struct wl_surface;
 
-namespace lerpos::runtime {
-
-struct LayerShellParams {
-  bool enabled = false;
-  QString layerNamespace;
-  QString screenName;
-  int layer = 3;      // 0=Background, 1=Bottom, 2=Top, 3=Overlay
-  bool anchorTop = true;
-  bool anchorBottom = true;
-  bool anchorLeft = true;
-  bool anchorRight = true;
-  int exclusiveZone = -1;
-  int marginTop = 0;
-  int marginBottom = 0;
-  int marginLeft = 0;
-  int marginRight = 0;
-  int keyboard = 1;   // 0=None, 1=Exclusive, 2=OnDemand
-  QSize explicitSize;
-};
+namespace lerp::kit::runtime {
 
 // Attaches or updates a native Wayland zwlr_layer_shell_v1 surface on a QWindow.
 // Safe no-op on non-Wayland platforms (e.g. offscreen tests).
-bool applyLayerShell(QWindow* window, const LayerShellParams& cfg);
+bool applyLayerShell(QWindow* window, const LayerSurfaceConfig& cfg);
 
-} // namespace lerpos::runtime
+// Sets or clears a native Wayland wl_surface input region on a QWindow.
+// Safe no-op returning false on non-Wayland platforms.
+bool applyWindowInputRegion(QWindow* window, const QRegion& region);
+bool clearWindowInputRegion(QWindow* window);
+
+// Returns the native Wayland wl_surface* for a QWindow, or nullptr if not yet
+// created or on a non-Wayland platform.
+::wl_surface* waylandSurfaceForWindow(QWindow* window);
+
+// Updates xdg_toplevel app_id on a QWindow's Wayland shell surface.
+void applyWaylandShellAppId(QWindow* window, const QString& appId);
+
+} // namespace lerp::kit::runtime

@@ -1,40 +1,239 @@
 #include "LayerShell.hpp"
 
+#include <QEvent>
 #include <QGuiApplication>
 #include <QObject>
+#include <QPlatformSurfaceEvent>
+#include <QPointer>
+#include <QQuickWindow>
 #include <QScreen>
 #include <QVariant>
 #include <QWindow>
 
-#if defined(LERP_HAS_LAYER_SHELL)
-
+#if defined(LERP_HAS_QT_WAYLAND_PRIVATE)
+#include <cmath>
+// libstdc++'s C++20+ <math.h> wrapper injects `using std::lerp;` into the global
+// namespace, colliding with `namespace lerp`. `<wayland-util.h>` includes `<math.h>`
+// solely for `round()`; `<cmath>` is already included above.
+#if defined(__GLIBCXX__) && !defined(_GLIBCXX_MATH_H)
+#define _GLIBCXX_MATH_H 1
+using std::round;
+#endif
+#include <QtGui/qscreen_platform.h>
 #include <QtWaylandClient/private/qwaylanddisplay_p.h>
 #include <QtWaylandClient/private/qwaylandscreen_p.h>
-#include <QtWaylandClient/private/qwaylandshellintegration_p.h>
-#include <QtWaylandClient/private/qwaylandshellsurface_p.h>
 #include <QtWaylandClient/private/qwaylandsurface_p.h>
 #include <QtWaylandClient/private/qwaylandwindow_p.h>
+#include <wayland-client.h>
+#endif
 
+#if defined(LERP_HAS_LAYER_SHELL)
+#include <QtWaylandClient/private/qwaylandshellintegration_p.h>
+#include <QtWaylandClient/private/qwaylandshellsurface_p.h>
 #include "qwayland-wlr-layer-shell-unstable-v1.h"
 
 #include <algorithm>
 #include <any>
+#endif
 
-namespace lerpos::runtime {
+namespace lerp::kit::runtime {
+
+#if defined(LERP_HAS_QT_WAYLAND_PRIVATE)
 
 namespace {
 
-QtWayland::zwlr_layer_shell_v1::layer toWaylandLayer(int plane) noexcept {
-  switch (plane) {
-    case 0: return QtWayland::zwlr_layer_shell_v1::layer_background;
-    case 1: return QtWayland::zwlr_layer_shell_v1::layer_bottom;
-    case 2: return QtWayland::zwlr_layer_shell_v1::layer_top;
-    case 3: return QtWayland::zwlr_layer_shell_v1::layer_overlay;
-    default: return QtWayland::zwlr_layer_shell_v1::layer_overlay;
+bool isWaylandPlatform() {
+  return QGuiApplication::instance() != nullptr &&
+         QGuiApplication::platformName().startsWith(QStringLiteral("wayland"));
+}
+
+class InputRegionBridge final : public QObject {
+public:
+  explicit InputRegionBridge(QWindow* win)
+      : QObject(win)
+      , m_window(win) {
+    if (win) {
+      win->installEventFilter(this);
+      if (auto* qw = qobject_cast<QQuickWindow*>(win)) {
+        m_isQuickWindow = true;
+        QObject::connect(qw, &QQuickWindow::frameSwapped, this, [this]() {
+          m_hasCommittedFrame = true;
+        });
+      }
+      connectWaylandWindow();
+    }
+  }
+
+  bool hasCustomRegion = false;
+  QRegion region;
+
+  void connectWaylandWindow() {
+    if (!m_window || !m_window->handle()) return;
+    auto* ww = dynamic_cast<QtWaylandClient::QWaylandWindow*>(m_window->handle());
+    if (!ww || m_connectedHandle == ww) return;
+    m_connectedHandle = ww;
+    QObject::connect(
+        ww, &QtWaylandClient::QWaylandWindow::wlSurfaceCreated, this,
+        [this]() {
+          if (hasCustomRegion) {
+            applyNow(/*commitIfReady=*/true);
+          }
+        },
+        Qt::QueuedConnection);
+    QObject::connect(ww, &QtWaylandClient::QWaylandWindow::wlSurfaceDestroyed, this, [this]() {
+      m_hasCommittedFrame = false;
+    });
+  }
+
+  bool applyNow(bool commitIfReady) {
+    if (!m_window || !m_window->handle()) return false;
+    auto* ww = dynamic_cast<QtWaylandClient::QWaylandWindow*>(m_window->handle());
+    if (!ww) return false;
+    connectWaylandWindow();
+
+    wl_surface* surf = ww->wlSurface();
+    auto* disp = ww->display();
+    wl_compositor* comp = (disp && disp->compositor()) ? disp->compositor()->object() : nullptr;
+    if (!surf || !comp) return false;
+
+    if (hasCustomRegion) {
+      wl_region* reg = wl_compositor_create_region(comp);
+      if (!reg) return false;
+      for (const QRect& r : region) {
+        if (r.width() > 0 && r.height() > 0) {
+          wl_region_add(reg, r.x(), r.y(), r.width(), r.height());
+        }
+      }
+      wl_surface_set_input_region(surf, reg);
+      wl_region_destroy(reg);
+    } else {
+      wl_surface_set_input_region(surf, nullptr);
+    }
+
+    const bool readyToCommit = ww->isExposed() && (!m_isQuickWindow || m_hasCommittedFrame);
+    if (commitIfReady && readyToCommit) {
+      wl_surface_commit(surf);
+    }
+    return true;
+  }
+
+protected:
+  bool eventFilter(QObject* watched, QEvent* event) override {
+    if (watched == m_window) {
+      switch (event->type()) {
+        case QEvent::PlatformSurface: {
+          auto* pse = static_cast<QPlatformSurfaceEvent*>(event);
+          if (pse->surfaceEventType() == QPlatformSurfaceEvent::SurfaceCreated) {
+            m_hasCommittedFrame = false;
+            connectWaylandWindow();
+          } else if (pse->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed) {
+            m_hasCommittedFrame = false;
+            m_connectedHandle = nullptr;
+          }
+          break;
+        }
+        case QEvent::Hide:
+          m_hasCommittedFrame = false;
+          break;
+        case QEvent::Show:
+          connectWaylandWindow();
+          if (hasCustomRegion) applyNow(/*commitIfReady=*/false);
+          break;
+        case QEvent::Expose:
+          if (hasCustomRegion) applyNow(/*commitIfReady=*/false);
+          break;
+        case QEvent::Resize:
+          if (hasCustomRegion) applyNow(/*commitIfReady=*/true);
+          break;
+        default:
+          break;
+      }
+    }
+    return QObject::eventFilter(watched, event);
+  }
+
+private:
+  QWindow* m_window = nullptr;
+  QPointer<QObject> m_connectedHandle;
+  bool m_isQuickWindow = false;
+  bool m_hasCommittedFrame = false;
+};
+
+[[maybe_unused]] void reapplyWindowInputRegion(QWindow* window, bool commitIfReady) {
+  if (!window) return;
+  if (auto* bridge = window->property("_inputRegionBridge").value<InputRegionBridge*>()) {
+    if (bridge->hasCustomRegion) {
+      bridge->applyNow(commitIfReady);
+    }
   }
 }
 
-quint32 toWaylandAnchors(const LayerShellParams& s) noexcept {
+} // namespace
+
+bool applyWindowInputRegion(QWindow* window, const QRegion& region) {
+  if (!window || !isWaylandPlatform()) return false;
+  auto* bridge = window->property("_inputRegionBridge").value<InputRegionBridge*>();
+  if (!bridge) {
+    bridge = new InputRegionBridge(window);
+    window->setProperty("_inputRegionBridge", QVariant::fromValue(bridge));
+  }
+  bridge->hasCustomRegion = true;
+  bridge->region = region;
+  bridge->applyNow(/*commitIfReady=*/true);
+  return true;
+}
+
+bool clearWindowInputRegion(QWindow* window) {
+  if (!window || !isWaylandPlatform()) return false;
+  auto* bridge = window->property("_inputRegionBridge").value<InputRegionBridge*>();
+  if (bridge) {
+    bridge->hasCustomRegion = false;
+    bridge->region = {};
+    bridge->applyNow(/*commitIfReady=*/true);
+    return true;
+  }
+  if (auto* handle = window->handle()) {
+    if (auto* ww = dynamic_cast<QtWaylandClient::QWaylandWindow*>(handle)) {
+      if (wl_surface* surf = ww->wlSurface()) {
+        wl_surface_set_input_region(surf, nullptr);
+        if (ww->isExposed() && !qobject_cast<QQuickWindow*>(window)) {
+          wl_surface_commit(surf);
+        }
+      }
+    }
+  }
+  return true;
+}
+
+::wl_surface* waylandSurfaceForWindow(QWindow* window) {
+  if (!window || !window->handle() || !isWaylandPlatform()) return nullptr;
+  auto* ww = dynamic_cast<QtWaylandClient::QWaylandWindow*>(window->handle());
+  return ww ? ww->wlSurface() : nullptr;
+}
+
+#else
+
+bool applyWindowInputRegion(QWindow*, const QRegion&) { return false; }
+bool clearWindowInputRegion(QWindow*) { return false; }
+::wl_surface* waylandSurfaceForWindow(QWindow*) { return nullptr; }
+
+#endif
+
+#if defined(LERP_HAS_LAYER_SHELL)
+
+namespace {
+
+QtWayland::zwlr_layer_shell_v1::layer toWaylandLayer(LayerSurfaceConfig::Layer plane) noexcept {
+  switch (plane) {
+    case LayerSurfaceConfig::Layer::Background: return QtWayland::zwlr_layer_shell_v1::layer_background;
+    case LayerSurfaceConfig::Layer::Bottom:     return QtWayland::zwlr_layer_shell_v1::layer_bottom;
+    case LayerSurfaceConfig::Layer::Top:        return QtWayland::zwlr_layer_shell_v1::layer_top;
+    case LayerSurfaceConfig::Layer::Overlay:    return QtWayland::zwlr_layer_shell_v1::layer_overlay;
+  }
+  return QtWayland::zwlr_layer_shell_v1::layer_overlay;
+}
+
+quint32 toWaylandAnchors(const LayerSurfaceConfig& s) noexcept {
   quint32 a = 0;
   if (s.anchorTop)    a |= QtWayland::zwlr_layer_surface_v1::anchor_top;
   if (s.anchorBottom) a |= QtWayland::zwlr_layer_surface_v1::anchor_bottom;
@@ -43,16 +242,16 @@ quint32 toWaylandAnchors(const LayerShellParams& s) noexcept {
   return a;
 }
 
-QtWayland::zwlr_layer_surface_v1::keyboard_interactivity toWaylandKeyboard(int k) noexcept {
+QtWayland::zwlr_layer_surface_v1::keyboard_interactivity toWaylandKeyboard(LayerSurfaceConfig::KeyboardMode k) noexcept {
   switch (k) {
-    case 0: return QtWayland::zwlr_layer_surface_v1::keyboard_interactivity_none;
-    case 1: return QtWayland::zwlr_layer_surface_v1::keyboard_interactivity_exclusive;
-    case 2: return QtWayland::zwlr_layer_surface_v1::keyboard_interactivity_on_demand;
-    default: return QtWayland::zwlr_layer_surface_v1::keyboard_interactivity_none;
+    case LayerSurfaceConfig::KeyboardMode::None:      return QtWayland::zwlr_layer_surface_v1::keyboard_interactivity_none;
+    case LayerSurfaceConfig::KeyboardMode::Exclusive: return QtWayland::zwlr_layer_surface_v1::keyboard_interactivity_exclusive;
+    case LayerSurfaceConfig::KeyboardMode::OnDemand:  return QtWayland::zwlr_layer_surface_v1::keyboard_interactivity_on_demand;
   }
+  return QtWayland::zwlr_layer_surface_v1::keyboard_interactivity_none;
 }
 
-QSize computeLayerSize(const LayerShellParams& s, const QWindow* win) noexcept {
+QSize computeLayerSize(const LayerSurfaceConfig& s, const QWindow* win) noexcept {
   const bool horizStretch = s.anchorLeft && s.anchorRight;
   const bool vertStretch = s.anchorTop && s.anchorBottom;
   const int fallbackW = (s.explicitSize.width() > 0) ? s.explicitSize.width() : std::max(1, win ? win->width() : 1);
@@ -68,14 +267,66 @@ QScreen* findScreenByName(const QString& name) {
   return nullptr;
 }
 
+wl_output* resolveWaylandOutput(QWindow* qwin, const QString& screenName) {
+  QScreen* screen = findScreenByName(screenName);
+  if (screen && qwin && qwin->screen() != screen) {
+    qwin->setScreen(screen);
+  }
+  if (!screen && qwin) {
+    screen = qwin->screen();
+  }
+  if (!screen) return nullptr;
+
+  if (auto* platformScreen = screen->handle(); platformScreen && platformScreen->isPlaceholder()) {
+    return nullptr;
+  }
+  if (auto* native = screen->nativeInterface<QNativeInterface::QWaylandScreen>()) {
+    if (wl_output* out = native->output()) {
+      return out;
+    }
+  }
+  if (auto* ws = dynamic_cast<QtWaylandClient::QWaylandScreen*>(screen->handle())) {
+    if (!ws->isPlaceholder()) {
+      return ws->output();
+    }
+  }
+  return nullptr;
+}
+
 class LayerSurface;
 class LayerShellIntegration;
 
+LayerShellIntegration* sharedLayerShellIntegration(QtWaylandClient::QWaylandDisplay* display);
+
 class LayerShellBridge final : public QObject {
 public:
-  explicit LayerShellBridge(QWindow* win) : QObject(win) {}
-  LayerShellParams state;
+  explicit LayerShellBridge(QWindow* win)
+      : QObject(win)
+      , m_window(win) {
+    if (win) win->installEventFilter(this);
+  }
+
+  LayerSurfaceConfig state;
   LayerSurface* surface = nullptr;
+
+protected:
+  bool eventFilter(QObject* watched, QEvent* event) override {
+    if (watched == m_window && state.enabled) {
+      if (event->type() == QEvent::PlatformSurface) {
+        auto* pse = static_cast<QPlatformSurfaceEvent*>(event);
+        if (pse->surfaceEventType() == QPlatformSurfaceEvent::SurfaceCreated) {
+          ensureShellIntegrationAttached();
+        }
+      } else if (event->type() == QEvent::Show) {
+        ensureShellIntegrationAttached();
+      }
+    }
+    return QObject::eventFilter(watched, event);
+  }
+
+private:
+  void ensureShellIntegrationAttached();
+  QWindow* m_window = nullptr;
 };
 
 class LayerShellIntegration final
@@ -92,6 +343,21 @@ public:
   QtWaylandClient::QWaylandShellSurface* createShellSurface(QtWaylandClient::QWaylandWindow* window) override;
 };
 
+void LayerShellBridge::ensureShellIntegrationAttached() {
+  if (!m_window || !state.enabled) return;
+  if (QScreen* targetScr = findScreenByName(state.screenName)) {
+    if (m_window->screen() != targetScr) {
+      m_window->setScreen(targetScr);
+    }
+  }
+  auto* waylandWindow = dynamic_cast<QtWaylandClient::QWaylandWindow*>(m_window->handle());
+  if (!waylandWindow) return;
+  auto* integration = sharedLayerShellIntegration(waylandWindow->display());
+  if (integration && waylandWindow->shellIntegration() != integration) {
+    waylandWindow->setShellIntegration(integration);
+  }
+}
+
 class LayerSurface final
     : public QtWaylandClient::QWaylandShellSurface
     , public QtWayland::zwlr_layer_surface_v1 {
@@ -99,21 +365,10 @@ public:
   LayerSurface(LayerShellIntegration* shell, QtWaylandClient::QWaylandWindow* waylandWindow)
       : QtWaylandClient::QWaylandShellSurface(waylandWindow) {
     QWindow* qwin = waylandWindow->window();
-    m_bridge = qwin ? qwin->property("_lerp_layershell_bridge").value<LayerShellBridge*>() : nullptr;
-    const LayerShellParams s = m_bridge ? m_bridge->state : LayerShellParams{};
+    m_bridge = qwin ? qwin->property("_layerShellBridge").value<LayerShellBridge*>() : nullptr;
+    const LayerSurfaceConfig s = m_bridge ? m_bridge->state : LayerSurfaceConfig{};
 
-    wl_output* output = nullptr;
-    if (QScreen* targetScr = findScreenByName(s.screenName)) {
-      qwin->setScreen(targetScr);
-    }
-    if (qwin && qwin->screen()) {
-      if (auto* ws = dynamic_cast<QtWaylandClient::QWaylandScreen*>(qwin->screen()->handle())) {
-        if (!ws->isPlaceholder() && ws->output()) {
-          output = ws->output();
-        }
-      }
-    }
-
+    wl_output* output = resolveWaylandOutput(qwin, s.screenName);
     const QString ns = s.layerNamespace.isEmpty() ? QStringLiteral("lerp-overlay") : s.layerNamespace;
     init(shell->get_layer_surface(waylandWindow->waylandSurface()->object(), output, toWaylandLayer(s.layer), ns));
 
@@ -137,8 +392,8 @@ public:
 
   void commitUpdatedState() {
     if (!m_bridge || !isInitialized()) return;
-    const LayerShellParams& p = m_bridge->state;
-    const LayerShellParams& c = m_committed;
+    const LayerSurfaceConfig& p = m_bridge->state;
+    const LayerSurfaceConfig& c = m_committed;
     QWindow* qwin = window() ? window()->window() : nullptr;
 
     const QSize newSz = computeLayerSize(p, qwin);
@@ -183,16 +438,22 @@ public:
   void applyConfigure() override {
     if (window() && m_size.isValid()) {
       window()->resizeFromApplyConfigure(m_size);
+      reapplyWindowInputRegion(window()->window(), /*commitIfReady=*/false);
     }
   }
 
 protected:
   void zwlr_layer_surface_v1_configure(uint32_t serial, uint32_t width, uint32_t height) override {
     ack_configure(serial);
-    m_size = QSize(static_cast<int>(width), static_cast<int>(height));
+    QWindow* qwin = window() ? window()->window() : nullptr;
+    const QSize fallback = computeLayerSize(m_committed, qwin);
+    const int w = (width > 0) ? static_cast<int>(width) : std::max(1, fallback.width());
+    const int h = (height > 0) ? static_cast<int>(height) : std::max(1, fallback.height());
+    m_size = QSize(w, h);
     if (!m_configured) {
       m_configured = true;
       window()->resizeFromApplyConfigure(m_size);
+      reapplyWindowInputRegion(qwin, /*commitIfReady=*/false);
 #if QT_VERSION < QT_VERSION_CHECK(6, 7, 0)
       window()->handleExpose(QRect(QPoint(), m_size));
 #elif QT_VERSION < QT_VERSION_CHECK(6, 9, 0)
@@ -213,7 +474,7 @@ protected:
 
 private:
   LayerShellBridge* m_bridge = nullptr;
-  LayerShellParams m_committed;
+  LayerSurfaceConfig m_committed;
   QSize m_size;
   bool m_configured = false;
 };
@@ -238,26 +499,25 @@ LayerShellIntegration* sharedLayerShellIntegration(QtWaylandClient::QWaylandDisp
 
 } // namespace
 
-bool applyLayerShell(QWindow* window, const LayerShellParams& cfg) {
+bool applyLayerShell(QWindow* window, const LayerSurfaceConfig& cfg) {
   if (!window || !cfg.enabled) return false;
 
   if (QScreen* targetScr = findScreenByName(cfg.screenName)) {
     window->setScreen(targetScr);
   }
 
-  auto* bridge = window->property("_lerp_layershell_bridge").value<LayerShellBridge*>();
+  auto* bridge = window->property("_layerShellBridge").value<LayerShellBridge*>();
   if (!bridge) {
     bridge = new LayerShellBridge(window);
-    window->setProperty("_lerp_layershell_bridge", QVariant::fromValue(bridge));
+    window->setProperty("_layerShellBridge", QVariant::fromValue(bridge));
   }
 
   const bool wasVisible = window->isVisible();
-  const bool nsChanged = (bridge->surface != nullptr && bridge->state.layerNamespace != cfg.layerNamespace);
+  const bool nsOrScreenChanged =
+      (bridge->surface != nullptr &&
+       (bridge->state.layerNamespace != cfg.layerNamespace ||
+        bridge->state.screenName != cfg.screenName));
   bridge->state = cfg;
-
-  if (nsChanged && wasVisible) {
-    window->hide();
-  }
 
   if (!window->handle()) {
     QScreen* scr = window->screen();
@@ -275,28 +535,43 @@ bool applyLayerShell(QWindow* window, const LayerShellParams& cfg) {
     return false;
   }
 
+  const bool roleMismatch = wasVisible && (waylandWindow->shellIntegration() != integration);
+  const bool needsRemap = wasVisible && (nsOrScreenChanged || roleMismatch);
+
+  if (needsRemap) {
+    window->hide();
+  }
+
   if (waylandWindow->shellIntegration() != integration) {
     waylandWindow->setShellIntegration(integration);
   }
 
-  if (bridge->surface) {
+  if (bridge->surface && !needsRemap) {
     bridge->surface->commitUpdatedState();
   }
 
-  if (nsChanged && wasVisible) {
+  if (needsRemap) {
     window->show();
   }
   return true;
 }
 
-} // namespace lerpos::runtime
+void applyWaylandShellAppId(QWindow* window, const QString& appId) {
+  if (!window || appId.isEmpty()) return;
+  if (auto* handle = window->handle()) {
+    if (auto* ww = dynamic_cast<QtWaylandClient::QWaylandWindow*>(handle)) {
+      if (auto* ss = ww->shellSurface()) {
+        ss->setAppId(appId);
+      }
+    }
+  }
+}
 
 #else
 
-namespace lerpos::runtime {
-
-bool applyLayerShell(QWindow*, const LayerShellParams&) { return false; }
-
-} // namespace lerpos::runtime
+bool applyLayerShell(QWindow*, const LayerSurfaceConfig&) { return false; }
+void applyWaylandShellAppId(QWindow*, const QString&) {}
 
 #endif
+
+} // namespace lerp::kit::runtime
