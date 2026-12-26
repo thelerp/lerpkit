@@ -283,10 +283,10 @@ void Clamp::setChild(QQuickItem* child) {
     m_child->deleteLater();
   }
   m_child = child;
-  if (m_child) {
-    m_child->setParentItem(this);
-    if (!m_child->parent()) m_child->setParent(this);
-    connect(m_child, &QQuickItem::implicitHeightChanged, this, &Clamp::layoutChild);
+  if (child) {
+    child->setParentItem(this);
+    if (!child->parent()) child->setParent(this);
+    connect(child, &QQuickItem::implicitHeightChanged, this, &Clamp::layoutChild);
   }
   layoutChild();
 }

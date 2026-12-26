@@ -222,9 +222,10 @@ void ViewSwitcher::rebuildButtons() {
   m_buttons.clear();
   m_icons.clear();
   m_labels.clear();
-  if (!m_stack) return;
+  auto* stack = m_stack.data();
+  if (!stack) return;
 
-  const auto& pages = m_stack->pages();
+  const auto& pages = stack->pages();
   const bool narrow = (m_style == ViewSwitcherStyle::Narrow);
   for (int i = 0; i < static_cast<int>(pages.size()); ++i) {
     const auto& p = pages[i];
@@ -272,8 +273,9 @@ void ViewSwitcher::rebuildButtons() {
 }
 
 void ViewSwitcher::syncActiveState() {
-  if (!m_stack) return;
-  const int cur = m_stack->visibleChildIndex();
+  auto* stack = m_stack.data();
+  if (!stack) return;
+  const int cur = stack->visibleChildIndex();
   for (int i = 0; i < static_cast<int>(m_buttons.size()); ++i) {
     const bool active = (i == cur);
     m_buttons[i]->setBackgroundRole(active ? ColorRole::SurfaceActive : ColorRole::Transparent);
@@ -396,10 +398,11 @@ void TabBar::positionActivePill(bool animate) {
   Motion::animateScalar(
       m_activePill, "tab_pill_glide", 0.0, 1.0, 185, QEasingCurve::OutCubic,
       [pill, fx, tx, fw, tw](qreal t) {
-        if (!pill) return;
-        pill->setX(fx + (tx - fx) * t);
-        pill->setWidth(fw + (tw - fw) * t);
-        pill->relayout(true);
+        FlexItem* p = pill.data();
+        if (!p) return;
+        p->setX(fx + (tx - fx) * t);
+        p->setWidth(fw + (tw - fw) * t);
+        p->relayout(true);
       });
 }
 
@@ -489,8 +492,8 @@ void TabBar::rebuildTabs(bool animate) {
     if (wasShown && animate && window() != nullptr) {
       QPointer<TabBar> self(this);
       Motion::revealHeight(this, false, 44.0, 180, [self]() {
-        if (self && self->m_autoHide && self->m_tabs.size() <= 1 && self->m_track) {
-          self->m_track->clearChildren();
+        if (auto* s = self.data(); s && s->m_autoHide && s->m_tabs.size() <= 1 && s->m_track) {
+          s->m_track->clearChildren();
         }
       });
     } else {
@@ -612,9 +615,10 @@ void TabBar::rebuildTabs(bool animate) {
     if (animate && window() != nullptr) {
       QPointer<TabBar> self(this);
       Motion::revealHeight(this, true, 44.0, 200, [self]() {
-        if (!self) return;
-        if (self->m_track) self->m_track->relayout(true);
-        self->positionActivePill(false);
+        auto* s = self.data();
+        if (!s) return;
+        if (s->m_track) s->m_track->relayout(true);
+        s->positionActivePill(false);
       });
     } else {
       setVisibleInLayout(true);

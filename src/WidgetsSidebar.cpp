@@ -306,12 +306,12 @@ void OverlaySplitView::setSidebar(QQuickItem* sidebar, qreal width) {
     layoutParts();
     return;
   }
-  if (m_sidebar) { m_sidebar->setParentItem(nullptr); m_sidebar->deleteLater(); }
+  if (auto* old = m_sidebar.data()) { old->setParentItem(nullptr); old->deleteLater(); }
   m_sidebar = sidebar;
   m_sidebarWidth = std::max<qreal>(160.0, width);
-  if (m_sidebar) {
-    m_sidebar->setParentItem(this);
-    if (!m_sidebar->parent()) m_sidebar->setParent(this);
+  if (auto* sb = m_sidebar.data()) {
+    sb->setParentItem(this);
+    if (!sb->parent()) sb->setParent(this);
   }
   syncSidebarMaterial();
   layoutParts();
@@ -319,12 +319,12 @@ void OverlaySplitView::setSidebar(QQuickItem* sidebar, qreal width) {
 
 void OverlaySplitView::setContent(QQuickItem* content) {
   if (m_content == content) return;
-  if (m_content) { m_content->setParentItem(nullptr); m_content->deleteLater(); }
+  if (auto* old = m_content.data()) { old->setParentItem(nullptr); old->deleteLater(); }
   m_content = content;
-  if (m_content) {
-    m_content->setParentItem(this);
-    if (!m_content->parent()) m_content->setParent(this);
-    m_content->setZ(0);
+  if (auto* ct = m_content.data()) {
+    ct->setParentItem(this);
+    if (!ct->parent()) ct->setParent(this);
+    ct->setZ(0);
   }
   layoutParts();
 }
@@ -368,15 +368,16 @@ void OverlaySplitView::setShowSidebar(bool show) {
           if (scrim) scrim->setOpacity(show ? t : (1.0 - t));
         },
         [self, sb, scrim, show]() {
-          if (!self) return;
-          self->m_sidebarProgress = show ? 1.0 : 0.0;
+          auto* s = self.data();
+          if (!s) return;
+          s->m_sidebarProgress = show ? 1.0 : 0.0;
           if (!show) {
-            if (sb) sb->setVisible(false);
-            if (scrim) scrim->setVisible(false);
+            if (auto* sbPtr = sb.data()) sbPtr->setVisible(false);
+            if (auto* scPtr = scrim.data()) scPtr->setVisible(false);
           } else {
-            self->layoutParts();
+            s->layoutParts();
           }
-          if (scrim) scrim->setOpacity(1.0);
+          if (auto* scPtr = scrim.data()) scPtr->setOpacity(1.0);
         });
     return;
   }
@@ -387,14 +388,16 @@ void OverlaySplitView::setShowSidebar(bool show) {
   detail::animateScalar(
       this, "osv_dock", from, to, 210, QEasingCurve::OutCubic,
       [self](qreal p) {
-        if (!self) return;
-        self->m_sidebarProgress = p;
-        self->layoutParts();
+        if (auto* s = self.data()) {
+          s->m_sidebarProgress = p;
+          s->layoutParts();
+        }
       },
       [self, to]() {
-        if (!self) return;
-        self->m_sidebarProgress = to;
-        self->layoutParts();
+        if (auto* s = self.data()) {
+          s->m_sidebarProgress = to;
+          s->layoutParts();
+        }
       });
 }
 void OverlaySplitView::toggleSidebar() { setShowSidebar(!m_showSidebar); }

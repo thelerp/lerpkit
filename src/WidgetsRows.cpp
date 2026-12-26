@@ -549,9 +549,9 @@ void ExpanderRow::addRow(QQuickItem* row) {
   if (m_rowCount > 0) {
     auto* divWrap = new FlexItem(FlexDirection::Row);
     divWrap->setPadding(0.0, Tokens::Space::Lg);
-    auto* d = new Divider(false);
-    d->setOpacity(0.35);
-    divWrap->addChild(d, 1.0);
+    auto* sep = new Divider(false);
+    sep->setOpacity(0.35);
+    divWrap->addChild(sep, 1.0);
     m_body->addChild(divWrap, 0.0);
   }
   auto* indentWrap = new FlexItem(FlexDirection::Row);
@@ -732,7 +732,7 @@ PreferencesGroup::PreferencesGroup(QQuickItem* parent)
 
 void PreferencesGroup::setTitle(const QString& title) {
   const bool want = !title.isEmpty();
-  m_titleLbl->setProperty("_lerpWantVis", want);
+  m_titleLbl->setProperty("_kitWantVisible", want);
   m_titleLbl->setText(title);
   m_titleLbl->setVisibleInLayout(want);
   syncHeaderVisibility();
@@ -740,7 +740,7 @@ void PreferencesGroup::setTitle(const QString& title) {
 
 void PreferencesGroup::setDescription(const QString& desc) {
   const bool want = !desc.isEmpty();
-  m_descLbl->setProperty("_lerpWantVis", want);
+  m_descLbl->setProperty("_kitWantVisible", want);
   m_descLbl->setText(desc);
   m_descLbl->setVisibleInLayout(want);
   syncHeaderVisibility();
@@ -760,9 +760,9 @@ void PreferencesGroup::setHeaderSuffix(QQuickItem* suffix) {
 void PreferencesGroup::addRow(QQuickItem* row) {
   if (!row) return;
   if (m_rowCount > 0) {
-    auto* d = new Divider(false);
-    d->setOpacity(Tokens::Opacity::MutedSep);
-    m_card->addChild(d, 0.0);
+    auto* sep = new Divider(false);
+    sep->setOpacity(Tokens::Opacity::MutedSep);
+    m_card->addChild(sep, 0.0);
   }
   m_card->addChild(row, 0.0);
   if (auto* fl = qobject_cast<FlexItem*>(row)) {
@@ -796,8 +796,8 @@ void PreferencesGroup::syncRowRadii() {
 }
 
 void PreferencesGroup::syncHeaderVisibility() {
-  const bool any = m_titleLbl->property("_lerpWantVis").toBool()
-                || m_descLbl->property("_lerpWantVis").toBool()
+  const bool any = m_titleLbl->property("_kitWantVisible").toBool()
+                || m_descLbl->property("_kitWantVisible").toBool()
                 || m_headerSuffix != nullptr;
   m_headerRow->setVisibleInLayout(any);
   markLayoutDirty();

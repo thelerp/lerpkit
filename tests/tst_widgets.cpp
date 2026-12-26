@@ -1,5 +1,6 @@
-// Unit test suite exercising all LerpKit Desktop Widgets (pure C++23, zero QQmlEngine).
+// Unit test suite for LerpKit desktop widgets.
 #include "lerp/kit/AppSettings.hpp"
+#include "lerp/kit/Glass.hpp"
 #include "lerp/kit/LerpKit.hpp"
 
 #include <QDir>
@@ -265,8 +266,13 @@ int main(int argc, char* argv[]) {
     assert(frostedSb->selectionStyle() == SidebarSelectionStyle::Accent);
     frostedSb->setSelectionStyle(SidebarSelectionStyle::Neutral);
     assert(frostedSb->selectionStyle() == SidebarSelectionStyle::Neutral);
-    assert(sidebarGlassColor().alpha() == Tokens::Opacity::SidebarGlassAlphaDark ||
-           sidebarGlassColor().alpha() == Tokens::Opacity::SidebarGlassAlphaLight);
+    if (BackdropBlur::protocolAvailable() && Theme::instance().glassEnabled() &&
+        !Theme::instance().reduceTransparency()) {
+      assert(sidebarGlassColor().alpha() == Tokens::Opacity::SidebarGlassAlphaDark ||
+             sidebarGlassColor().alpha() == Tokens::Opacity::SidebarGlassAlphaLight);
+    } else {
+      assert(sidebarGlassColor().alpha() == 255);
+    }
 
     int selNotifyCount = 0;
     frostedSb->setOnSelected([&selNotifyCount](const QString&) { ++selNotifyCount; });
@@ -476,6 +482,6 @@ int main(int argc, char* argv[]) {
     else qunsetenv("XDG_CONFIG_HOME");
   }
 
-  std::cout << "tst_widgets: ALL 32 LerpKit desktop widgets + Liquid Glass, Theme & AppSettings passed!\n";
+  std::cout << "tst_widgets: passed\n";
   return 0;
 }

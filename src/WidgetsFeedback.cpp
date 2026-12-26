@@ -259,9 +259,9 @@ QColor Avatar::resolvedFillColor() const {
 
 void Avatar::paint(QPainter* p) {
   if (!p) return;
-  const qreal d = std::min(width(), height());
-  if (d <= 2.0) return;
-  const QRectF r((width() - d) * 0.5, (height() - d) * 0.5, d, d);
+  const qreal diam = std::min(width(), height());
+  if (diam <= 2.0) return;
+  const QRectF r((width() - diam) * 0.5, (height() - diam) * 0.5, diam, diam);
 
   p->setRenderHint(QPainter::Antialiasing, true);
   p->setRenderHint(QPainter::SmoothPixmapTransform, true);
@@ -288,7 +288,7 @@ void Avatar::paint(QPainter* p) {
     const QString init = m_showInitials ? computeInitials() : QString();
     if (!init.isEmpty()) {
       p->setFont(Theme::instance().uiFont(
-          std::max(10, static_cast<int>(std::round(d * 0.38))), QFont::DemiBold));
+          std::max(10, static_cast<int>(std::round(diam * 0.38))), QFont::DemiBold));
       p->setPen(Theme::readableOn(fill));
       p->drawText(r, Qt::AlignCenter, init);
     }
@@ -366,23 +366,23 @@ void StatusPage::setCompact(bool compact) { m_compact = compact; syncLayout(); }
 
 void StatusPage::setPrimaryAction(const QString& label, std::function<void()> onClick) {
   const bool want = !label.isEmpty();
-  m_primaryBtn->setProperty("_lerpWantVis", want);
+  m_primaryBtn->setProperty("_kitWantVisible", want);
   m_primaryBtn->setText(label);
   m_primaryBtn->setOnClick(std::move(onClick));
   m_primaryBtn->setVisibleInLayout(want);
-  const bool any = m_primaryBtn->property("_lerpWantVis").toBool()
-                || m_secondaryBtn->property("_lerpWantVis").toBool();
+  const bool any = m_primaryBtn->property("_kitWantVisible").toBool()
+                || m_secondaryBtn->property("_kitWantVisible").toBool();
   m_actionsRow->setVisibleInLayout(any);
 }
 
 void StatusPage::setSecondaryAction(const QString& label, std::function<void()> onClick) {
   const bool want = !label.isEmpty();
-  m_secondaryBtn->setProperty("_lerpWantVis", want);
+  m_secondaryBtn->setProperty("_kitWantVisible", want);
   m_secondaryBtn->setText(label);
   m_secondaryBtn->setOnClick(std::move(onClick));
   m_secondaryBtn->setVisibleInLayout(want);
-  const bool any = m_primaryBtn->property("_lerpWantVis").toBool()
-                || m_secondaryBtn->property("_lerpWantVis").toBool();
+  const bool any = m_primaryBtn->property("_kitWantVisible").toBool()
+                || m_secondaryBtn->property("_kitWantVisible").toBool();
   m_actionsRow->setVisibleInLayout(any);
 }
 
@@ -435,9 +435,10 @@ void ProgressBar::setFraction(double ratio01) {
   QPointer<ProgressBar> self(this);
   detail::animateScalar(this, "pb_frac", m_displayFraction, next, 160, QEasingCurve::OutCubic,
                         [self](qreal v) {
-                          if (!self) return;
-                          self->m_displayFraction = v;
-                          self->update();
+                          if (auto* s = self.data()) {
+                            s->m_displayFraction = v;
+                            s->update();
+                          }
                         });
 }
 void ProgressBar::setIndeterminate(bool indeterminate) {
@@ -560,13 +561,13 @@ void Spinner::syncTimer() {
 
 void Spinner::paint(QPainter* p) {
   if (!p) return;
-  const qreal d = std::min(width(), height());
-  if (d <= 4.0) return;
+  const qreal diam = std::min(width(), height());
+  if (diam <= 4.0) return;
   p->setRenderHint(QPainter::Antialiasing, true);
 
   const qreal inset = m_stroke * 0.5 + 0.5;
-  const QRectF arcRect((width() - d) * 0.5 + inset, (height() - d) * 0.5 + inset,
-                       d - inset * 2.0, d - inset * 2.0);
+  const QRectF arcRect((width() - diam) * 0.5 + inset, (height() - diam) * 0.5 + inset,
+                       diam - inset * 2.0, diam - inset * 2.0);
   const QColor fg = resolveColor(m_colorRole);
 
   p->setPen(QPen(alphaBlend(fg, 44), m_stroke, Qt::SolidLine, Qt::RoundCap));
