@@ -85,6 +85,7 @@ bool isPdfSuffix(const QString& ext) {
   return ext == QLatin1String("pdf");
 }
 
+#if defined(LERP_THUMB_HAS_FFMPEG) || defined(LERP_THUMB_HAS_POPPLER)
 QImage roundClipImage(const QImage& src, qreal radius, bool fillWhiteBg = false) {
   if (src.isNull()) return {};
   QImage out(src.size(), QImage::Format_ARGB32_Premultiplied);
@@ -101,7 +102,9 @@ QImage roundClipImage(const QImage& src, qreal radius, bool fillWhiteBg = false)
   p.drawImage(0, 0, src);
   return out;
 }
+#endif
 
+#ifdef LERP_THUMB_HAS_FFMPEG
 QImage decorateVideoThumbnail(const QImage& frame) {
   if (frame.isNull()) return {};
   const qreal minSide = std::min(frame.width(), frame.height());
@@ -132,6 +135,7 @@ QImage decorateVideoThumbnail(const QImage& frame) {
   p.drawPolygon(tri);
   return out;
 }
+#endif
 
 QImage loadImageScaled(const QString& path, const QSize& target) {
   QImageReader::setAllocationLimit(384); // MiB (supports up to 8K uncompressed RGBA wallpapers)

@@ -26,7 +26,28 @@ endif()
 
 find_program(QT6_QSB qsb HINTS /usr/lib/qt6/bin /usr/lib64/qt6/bin REQUIRED)
 find_program(WAYLAND_SCANNER wayland-scanner)
-find_program(QT_WAYLAND_SCANNER qtwaylandscanner HINTS /usr/lib/qt6/libexec /usr/libexec/qt6 /usr/bin)
+if(TARGET Qt6::qtwaylandscanner)
+  get_target_property(QT_WAYLAND_SCANNER Qt6::qtwaylandscanner IMPORTED_LOCATION)
+  if(NOT QT_WAYLAND_SCANNER)
+    get_target_property(QT_WAYLAND_SCANNER Qt6::qtwaylandscanner IMPORTED_LOCATION_RELEASE)
+  endif()
+endif()
+if(NOT QT_WAYLAND_SCANNER)
+  find_program(QT_WAYLAND_SCANNER qtwaylandscanner
+    HINTS
+      "${QT6_INSTALL_PREFIX}/${QT6_INSTALL_LIBEXECS}"
+      "${QT6_INSTALL_PREFIX}/lib/qt6"
+      "${QT6_INSTALL_PREFIX}/lib64/qt6/libexec"
+      /usr/lib/qt6
+      /usr/lib64/qt6/libexec
+      /usr/lib/qt6/libexec
+      /usr/lib64/qt6
+      /usr/libexec/qt6
+      /usr/lib/x86_64-linux-gnu/qt6/libexec
+      /usr/lib/aarch64-linux-gnu/qt6/libexec
+      /usr/bin
+  )
+endif()
 
 set(LERPKIT_RUNTIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime")
 set(LUCIDE_JS "${CMAKE_CURRENT_SOURCE_DIR}/assets/LucidePaths.js")
@@ -140,6 +161,15 @@ if(LERP_HAS_LAYER_SHELL_SUPPORT)
   )
   list(APPEND SHIM_WAYLAND_SOURCES "${_ls_qhdr}" "${_ls_qsrc}")
   set_source_files_properties("${_ls_qsrc}" PROPERTIES COMPILE_OPTIONS "-Wno-shadow")
+  message(STATUS "LerpKit: layer-shell enabled (qtwaylandscanner=${QT_WAYLAND_SCANNER})")
+else()
+  if(NOT QT_WAYLAND_SCANNER)
+    message(WARNING "qtwaylandscanner not found — layer-shell disabled")
+  elseif(NOT TARGET Qt6::WaylandClient OR NOT TARGET Qt6::WaylandClientPrivate)
+    message(WARNING "Qt6::WaylandClient/WaylandClientPrivate not found — layer-shell disabled")
+  elseif(NOT TARGET PkgConfig::WAYLAND_CLIENT OR NOT WAYLAND_SCANNER)
+    message(WARNING "wayland-client/wayland-scanner not found — layer-shell disabled")
+  endif()
 endif()
 
 # Qt private runtime adapter (LayerShell + SharedRenderLoop) isolated from liblerpkit.so.

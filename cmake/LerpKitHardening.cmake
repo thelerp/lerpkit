@@ -54,11 +54,10 @@ function(lerp_apply_hardening target)
       if(NOT CMAKE_BUILD_TYPE)
         list(APPEND _cxx_flags -O2)
       endif()
-      list(APPEND _cxx_flags -fhardened)
-      # Suppress GCC's informational note if _FORTIFY_SOURCE is bypassed in Debug (-O0) builds
-      if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-        list(APPEND _cxx_flags -Wno-hardened)
-      endif()
+      list(APPEND _cxx_flags -fhardened -Wno-hardened)
+      # -Wno-hardened avoids spurious GCC notes when distro specs/flags already
+      # specify _FORTIFY_SOURCE or -fcf-protection (or in Debug -O0 builds);
+      # all remaining -fhardened protections stay enabled.
       target_link_options("${target}" PRIVATE -Wl,-z,relro,-z,now)
     elseif(LERP_ENABLE_HARDENING)
       list(APPEND _cxx_flags -D_GLIBCXX_ASSERTIONS -ftrivial-auto-var-init=zero)
