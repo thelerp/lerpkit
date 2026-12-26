@@ -151,7 +151,7 @@ void Icon::setCustomColor(const QColor& color) {
 }
 
 void Icon::setVisibleInLayout(bool v) {
-  if (isVisible() == v) return;
+  detail::setExplicitVisibleHint(this, v);
   setVisible(v);
   if (auto* p = qobject_cast<FlexItem*>(parentItem())) p->markLayoutDirty();
 }
@@ -230,16 +230,14 @@ QSGNode* Icon::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*) {
 }
 
 
-// Label (PlainText safe, zero QFontMetrics overhead, idempotent)
+// Label (Batched GPU Glyph Atlas TextItem — zero QtQuickPrivate)
 Label::Label(QQuickItem* parent)
     : QQuickItem(parent) {
-  auto* t = new QQuickText(this);
-  // CRITICAL: Lock PlainText so QQuickText::loadResource never dereferences null qmlContext!
-  t->setTextFormat(QQuickText::PlainText);
+  auto* t = new detail::TextItem(this);
   t->setFont(Theme::instance().uiFont(Tokens::Type::Body));
-  t->setElideMode(QQuickText::ElideRight);
+  t->setElideMode(Qt::ElideRight);
   t->setMaximumLineCount(1);
-  t->setVAlign(QQuickText::AlignVCenter);
+  t->setVAlign(Qt::AlignVCenter);
   m_textItem = t;
   syncTheme();
   syncImplicitFromText();
@@ -319,17 +317,17 @@ void Label::setCustomColor(const QColor& color) {
 
 void Label::setTextAlign(TextAlign align) {
   auto* t = asText(m_textItem);
-  if (align == TextAlign::Start) t->setHAlign(QQuickText::AlignLeft);
-  else if (align == TextAlign::Center) t->setHAlign(QQuickText::AlignHCenter);
-  else t->setHAlign(QQuickText::AlignRight);
+  if (align == TextAlign::Start) t->setHAlign(Qt::AlignLeft);
+  else if (align == TextAlign::Center) t->setHAlign(Qt::AlignHCenter);
+  else t->setHAlign(Qt::AlignRight);
 }
 
 void Label::setElide(TextElide elide) {
   auto* t = asText(m_textItem);
-  if (elide == TextElide::None) t->setElideMode(QQuickText::ElideNone);
-  else if (elide == TextElide::Left) t->setElideMode(QQuickText::ElideLeft);
-  else if (elide == TextElide::Middle) t->setElideMode(QQuickText::ElideMiddle);
-  else t->setElideMode(QQuickText::ElideRight);
+  if (elide == TextElide::None) t->setElideMode(Qt::ElideNone);
+  else if (elide == TextElide::Left) t->setElideMode(Qt::ElideLeft);
+  else if (elide == TextElide::Middle) t->setElideMode(Qt::ElideMiddle);
+  else t->setElideMode(Qt::ElideRight);
 }
 
 void Label::setMaxLines(int lines) {
@@ -344,8 +342,8 @@ void Label::setWrap(bool wrap) {
   if (m_wrap == wrap) return;
   m_wrap = wrap;
   auto* t = asText(m_textItem);
-  t->setWrapMode(wrap ? QQuickText::WrapAtWordBoundaryOrAnywhere : QQuickText::NoWrap);
-  t->setVAlign(QQuickText::AlignVCenter);
+  t->setWrapMode(wrap ? QTextOption::WrapAtWordBoundaryOrAnywhere : QTextOption::NoWrap);
+  t->setVAlign(Qt::AlignVCenter);
   syncImplicitFromText();
 }
 
@@ -360,7 +358,7 @@ void Label::setFixedWidth(qreal w) {
 }
 
 void Label::setVisibleInLayout(bool v) {
-  if (isVisible() == v) return;
+  detail::setExplicitVisibleHint(this, v);
   setVisible(v);
   if (auto* p = qobject_cast<FlexItem*>(parentItem())) p->markLayoutDirty();
 }
@@ -414,7 +412,7 @@ void Label::geometryChange(const QRectF& newGeo, const QRectF& oldGeo) {
 Divider::Divider(bool vertical, QQuickItem* parent)
     : QQuickItem(parent)
     , m_vertical(vertical) {
-  m_rect = new QQuickRectangle(this);
+  m_rect = new detail::ContinuousRect(this);
   if (vertical) {
     setImplicitWidth(1.0);
     setWidth(1.0);

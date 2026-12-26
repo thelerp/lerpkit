@@ -7,8 +7,6 @@
 #include <QQuickItem>
 #include <QRectF>
 
-#include <vector>
-
 namespace lerp::kit::detail {
 
 struct CornerRadii4 {
@@ -18,9 +16,8 @@ struct CornerRadii4 {
   qreal bottomLeft = 0.0;
 };
 
-// Build a QPainterPath for a rectangle with Apple CALayerCornerCurve.continuous (~60% Figma
-// smoothing, exact G2 cubic -> circular arc -> cubic) or true circular/capsule corners.
-// Automatically falls back to pure circular semicircles when radius >= min(w, h) / 2.
+// Builds a rectangle path with continuous G2-smoothed corners or circular arcs.
+// Falls back to pure semicircles when radius >= min(w, h) / 2.
 QPainterPath buildContinuousRectPath(const QRectF& rect, const CornerRadii4& radii,
                                      CornerCurve curve = CornerCurve::Continuous);
 
@@ -29,9 +26,7 @@ inline QPainterPath buildContinuousRectPath(const QRectF& rect, qreal radius,
   return buildContinuousRectPath(rect, CornerRadii4{radius, radius, radius, radius}, curve);
 }
 
-// GPU-accelerated Qt SceneGraph continuous-corner rectangle primitive.
-// Uses QSGGeometryNode + QSGVertexColorMaterial so every squircle of any color batches
-// into a single GPU draw call with zero texture memory and 1-physical-pixel analytic AA.
+// Batchable 4-vertex GPU SDF rounded rectangle with analytic 1px physical AA.
 class ContinuousRect final : public QQuickItem {
 public:
   explicit ContinuousRect(QQuickItem* parent = nullptr);

@@ -1,13 +1,16 @@
 #include "ContinuousRect.hpp"
+#include "PrivateHelpers.hpp"
 
 #include <QQuickWindow>
 #include <QSGGeometry>
 #include <QSGGeometryNode>
-#include <QSGVertexColorMaterial>
+#include <QSGMaterial>
+#include <QSGMaterialShader>
 
 #include <algorithm>
 #include <cmath>
-#include <cstdint>
+#include <cstddef>
+#include <cstring>
 #include <numbers>
 
 namespace lerp::kit::detail {
@@ -60,14 +63,10 @@ CornerParams computeCornerParams(double rawR, double edgeA, double edgeB,
   out.p = r;
   if (r <= 1e-4) return out;
 
-  // Automatic capsule / circle fallback: when radius reaches half the shorter box side
-  // (or caller explicitly requested Circular), use an exact 90-degree circular arc.
   if (curve == CornerCurve::Circular || rawR >= minHalfDim * 0.995) {
     return out;
   }
 
-  // Continuously taper smoothing to 0 as r approaches maxR so rectangular squircles
-  // morph smoothly into circular capsules without a discontinuity.
   const double maxSmooth = std::max(0.0, (maxR / r) - 1.0);
   const double s = std::min(kAppleSmoothing, maxSmooth);
   if (s <= 1e-3) {
@@ -80,7 +79,6 @@ CornerParams computeCornerParams(double rawR, double edgeA, double edgeB,
   const double sinBeta = std::sin(beta);
   const double cosBeta = std::cos(beta);
 
-  // Exact G2 match: kappa(0) = 0 at straight edge, kappa(1) = 1/r at circular arc join.
   const double b = r * tanHalf;
   const double uP2 = r * (1.0 - tanHalf);
   const double d = (3.0 * b * b) / (2.0 * r * sinBeta);
@@ -113,8 +111,6 @@ CornerRadii4 resolveClampedRadii(double w, double h, const CornerRadii4& raw) no
   return CornerRadii4{tl * f, tr * f, br * f, bl * f};
 }
 
-// Append corner contour points in clockwise order from edgeA (inward along u) to edgeB (inward along v).
-// Corner local transform: P(u, v) = origin + u * dirA + v * dirB.
 void appendCornerPoints(std::vector<Pt2>& pts, Pt2 origin, Pt2 dirA, Pt2 dirB,
                         const CornerParams& cp, double dpr) {
   auto mapPt = [&](double u, double v) noexcept -> Pt2 {
@@ -152,7 +148,6 @@ void appendCornerPoints(std::vector<Pt2>& pts, Pt2 origin, Pt2 dirA, Pt2 dirB,
   const int cubicSegs = std::clamp(static_cast<int>(std::ceil(physR * 0.22)), 5, 12);
   const int arcSegs = std::clamp(static_cast<int>(std::ceil(physR * 0.24)), 5, 14);
 
-  // Segment 1: cubic ease-in from straight edge A (p, 0) to arc start (uArc, vArc).
   const Pt2 c1p0{cp.p, 0.0};
   const Pt2 c1p1{cp.uP1, 0.0};
   const Pt2 c1p2{cp.uP2, 0.0};
@@ -163,7 +158,6 @@ void appendCornerPoints(std::vector<Pt2>& pts, Pt2 origin, Pt2 dirA, Pt2 dirB,
     pushUnique(mapPt(q.x, q.y));
   }
 
-  // Segment 2: circular arc from angle beta to (pi/2 - beta).
   const double a0 = cp.beta;
   const double a1 = kHalfPi - cp.beta;
   for (int i = 1; i <= arcSegs; ++i) {
@@ -174,7 +168,6 @@ void appendCornerPoints(std::vector<Pt2>& pts, Pt2 origin, Pt2 dirA, Pt2 dirB,
     pushUnique(mapPt(u, v));
   }
 
-  // Segment 3: symmetric cubic ease-out from arc end (vArc, uArc) to straight edge B (0, p).
   const Pt2 c2p0{cp.vArc, cp.uArc};
   const Pt2 c2p1{0.0, cp.uP2};
   const Pt2 c2p2{0.0, cp.uP1};
@@ -194,7 +187,6 @@ std::vector<Pt2> buildContour(double x0, double y0, double w, double h,
   const CornerRadii4 r = resolveClampedRadii(w, h, rawRadii);
   const double minHalf = std::min(w, h) * 0.5;
 
-  // Each corner's available lead-in along each edge is bounded so neighboring corners never collide.
   const auto halfShare = [](double total, double rA, double rB) noexcept {
     if (rA + rB <= 1e-4) return total * 0.5;
     return total * (rA / (rA + rB));
@@ -215,13 +207,11 @@ std::vector<Pt2> buildContour(double x0, double y0, double w, double h,
   const CornerParams cpBL = computeCornerParams(rawRadii.bottomLeft, botShareBL, leftShareBL, minHalf, curve);
 
   pts.reserve(96);
-  // Clockwise order starting at Top-Left (from left edge -> top edge), TR, BR, BL.
   appendCornerPoints(pts, Pt2{x0, y0},         Pt2{0.0, 1.0},  Pt2{1.0, 0.0},  cpTL, dpr);
   appendCornerPoints(pts, Pt2{x0 + w, y0},     Pt2{-1.0, 0.0}, Pt2{0.0, 1.0},  cpTR, dpr);
   appendCornerPoints(pts, Pt2{x0 + w, y0 + h}, Pt2{0.0, -1.0}, Pt2{-1.0, 0.0}, cpBR, dpr);
   appendCornerPoints(pts, Pt2{x0, y0 + h},     Pt2{1.0, 0.0},  Pt2{0.0, -1.0}, cpBL, dpr);
 
-  // Deduplicate closing vertex if it coincides with first vertex.
   if (pts.size() > 2) {
     const double dx = pts.back().x - pts.front().x;
     const double dy = pts.back().y - pts.front().y;
@@ -230,104 +220,142 @@ std::vector<Pt2> buildContour(double x0, double y0, double w, double h,
   return pts;
 }
 
-// Compute unit outward vertex normals (miter-clamped for sharp 90-deg corners) for a clockwise polygon.
-std::vector<Pt2> computeOutwardNormals(const std::vector<Pt2>& poly) {
-  const std::size_t n = poly.size();
-  std::vector<Pt2> normals(n);
-  if (n < 3) return normals;
+// 4-vertex batchable GPU SDF vertex layout (matches src/shaders/continuous_rect.vert).
+struct ContinuousRectVertex {
+  float x, y;                         // loc 0: qt_VertexPosition (batch-transformed)
+  float lx, ly, halfW, halfH;         // loc 1: aLocalAndHalf (untransformed local dp from center + halfSize)
+  float rTL, rTR, rBR, rBL;           // loc 2: aRadii
+  float fR, fG, fB, fA;               // loc 3: aFill (premultiplied RGBA)
+  float bR, bG, bB, bA;               // loc 4: aBorder (premultiplied RGBA)
+  float borderW, aaHalf, curve, pad;  // loc 5: aParams
+};
+static_assert(sizeof(ContinuousRectVertex) == 22 * sizeof(float),
+              "ContinuousRectVertex must be tightly packed (88 bytes)");
 
-  for (std::size_t i = 0; i < n; ++i) {
-    const Pt2& prev = poly[(i + n - 1) % n];
-    const Pt2& cur = poly[i];
-    const Pt2& next = poly[(i + 1) % n];
-
-    double e1x = cur.x - prev.x;
-    double e1y = cur.y - prev.y;
-    const double l1 = std::hypot(e1x, e1y);
-    if (l1 > 1e-6) { e1x /= l1; e1y /= l1; }
-
-    double e2x = next.x - cur.x;
-    double e2y = next.y - cur.y;
-    const double l2 = std::hypot(e2x, e2y);
-    if (l2 > 1e-6) { e2x /= l2; e2y /= l2; }
-
-    // For clockwise polygon in y-down screen coordinates, outward normal of edge (ex, ey) is (ey, -ex).
-    const double n1x = e1y, n1y = -e1x;
-    const double n2x = e2y, n2y = -e2x;
-    double nx = n1x + n2x;
-    double ny = n1y + n2y;
-    const double nl = std::hypot(nx, ny);
-    if (nl > 1e-6) {
-      nx /= nl;
-      ny /= nl;
-      const double dot = std::max(0.5, nx * n1x + ny * n1y);
-      const double miter = std::min(1.41421356, 1.0 / dot);
-      normals[i] = Pt2{nx * miter, ny * miter};
-    } else {
-      normals[i] = Pt2{n1x, n1y};
-    }
-  }
-  return normals;
+const QSGGeometry::AttributeSet& continuousRectAttributes() noexcept {
+  static const QSGGeometry::Attribute kAttrs[] = {
+      QSGGeometry::Attribute::createWithAttributeType(0, 2, QSGGeometry::FloatType, QSGGeometry::PositionAttribute),
+      QSGGeometry::Attribute::createWithAttributeType(1, 4, QSGGeometry::FloatType, QSGGeometry::UnknownAttribute),
+      QSGGeometry::Attribute::createWithAttributeType(2, 4, QSGGeometry::FloatType, QSGGeometry::UnknownAttribute),
+      QSGGeometry::Attribute::createWithAttributeType(3, 4, QSGGeometry::FloatType, QSGGeometry::UnknownAttribute),
+      QSGGeometry::Attribute::createWithAttributeType(4, 4, QSGGeometry::FloatType, QSGGeometry::UnknownAttribute),
+      QSGGeometry::Attribute::createWithAttributeType(5, 4, QSGGeometry::FloatType, QSGGeometry::UnknownAttribute),
+  };
+  static const QSGGeometry::AttributeSet kSet = {6, static_cast<int>(sizeof(ContinuousRectVertex)), kAttrs};
+  return kSet;
 }
 
-struct PremulColor {
-  unsigned char r, g, b, a;
+class ContinuousRectShader final : public QSGMaterialShader {
+public:
+  ContinuousRectShader() {
+    setShaderFileName(VertexStage, QStringLiteral(":/lerpkit/shaders/continuous_rect.vert.qsb"));
+    setShaderFileName(FragmentStage, QStringLiteral(":/lerpkit/shaders/continuous_rect.frag.qsb"));
+  }
+
+  bool updateUniformData(RenderState& state, QSGMaterial*, QSGMaterial*) override {
+    bool changed = false;
+    QByteArray* buf = state.uniformData();
+    if (!buf || buf->size() < 68) return false;
+    if (state.isMatrixDirty()) {
+      const QMatrix4x4 m = state.combinedMatrix();
+      std::memcpy(buf->data(), m.constData(), 64);
+      changed = true;
+    }
+    if (state.isOpacityDirty()) {
+      const float opacity = state.opacity();
+      std::memcpy(buf->data() + 64, &opacity, 4);
+      changed = true;
+    }
+    return changed;
+  }
 };
 
-inline PremulColor toPremul(const QColor& c) noexcept {
-  const double a = std::clamp<double>(c.alphaF(), 0.0, 1.0);
-  return PremulColor{
-      static_cast<unsigned char>(std::clamp(std::lround(c.redF() * a * 255.0), 0L, 255L)),
-      static_cast<unsigned char>(std::clamp(std::lround(c.greenF() * a * 255.0), 0L, 255L)),
-      static_cast<unsigned char>(std::clamp(std::lround(c.blueF() * a * 255.0), 0L, 255L)),
-      static_cast<unsigned char>(std::clamp(std::lround(a * 255.0), 0L, 255L)),
-  };
-}
+// Stateless batchable material: compare() always returns 0 so every ContinuousRect
+// of any color, radius, size, or border merges into a single GPU draw call.
+class ContinuousRectMaterial final : public QSGMaterial {
+public:
+  ContinuousRectMaterial() {
+    setFlag(Blending, true);
+    setFlag(RequiresFullMatrix, false);
+  }
 
-inline void pushTri(std::vector<QSGGeometry::ColoredPoint2D>& verts,
-                    Pt2 a, PremulColor ca,
-                    Pt2 b, PremulColor cb,
-                    Pt2 c, PremulColor cc) {
-  QSGGeometry::ColoredPoint2D va, vb, vc;
-  va.set(static_cast<float>(a.x), static_cast<float>(a.y), ca.r, ca.g, ca.b, ca.a);
-  vb.set(static_cast<float>(b.x), static_cast<float>(b.y), cb.r, cb.g, cb.b, cb.a);
-  vc.set(static_cast<float>(c.x), static_cast<float>(c.y), cc.r, cc.g, cc.b, cc.a);
-  verts.push_back(va);
-  verts.push_back(vb);
-  verts.push_back(vc);
-}
+  QSGMaterialType* type() const override {
+    static QSGMaterialType s_type;
+    return &s_type;
+  }
 
-inline void pushQuad(std::vector<QSGGeometry::ColoredPoint2D>& verts,
-                     Pt2 p0, PremulColor c0,
-                     Pt2 p1, PremulColor c1,
-                     Pt2 p2, PremulColor c2,
-                     Pt2 p3, PremulColor c3) {
-  pushTri(verts, p0, c0, p1, c1, p2, c2);
-  pushTri(verts, p0, c0, p2, c2, p3, c3);
-}
+  QSGMaterialShader* createShader(QSGRendererInterface::RenderMode) const override {
+    return new ContinuousRectShader();
+  }
+
+  int compare(const QSGMaterial*) const override {
+    return 0;
+  }
+};
 
 class ContinuousRectSGNode final : public QSGGeometryNode {
 public:
   ContinuousRectSGNode() {
-    auto* geom = new QSGGeometry(QSGGeometry::defaultAttributes_ColoredPoint2D(), 0);
+    auto* geom = new QSGGeometry(continuousRectAttributes(), 4, 6, QSGGeometry::UnsignedShortType);
     geom->setDrawingMode(QSGGeometry::DrawTriangles);
+    auto* idx = geom->indexDataAsUShort();
+    idx[0] = 0; idx[1] = 1; idx[2] = 2;
+    idx[3] = 0; idx[4] = 2; idx[5] = 3;
     setGeometry(geom);
     setFlag(QSGNode::OwnsGeometry, true);
     setMaterial(&m_mat);
     setFlag(QSGNode::OwnsMaterial, false);
   }
 
-  void setVertices(const std::vector<QSGGeometry::ColoredPoint2D>& verts) {
-    QSGGeometry* g = geometry();
-    g->allocate(static_cast<int>(verts.size()));
-    if (!verts.empty()) {
-      std::copy(verts.begin(), verts.end(), g->vertexDataAsColoredPoint2D());
-    }
+  void updateQuad(double w, double h, const CornerRadii4& radii,
+                  const QColor& fill, const QColor& border,
+                  double borderWidth, double dpr, CornerCurve curve) {
+    const float halfW = static_cast<float>(w * 0.5);
+    const float halfH = static_cast<float>(h * 0.5);
+    const float aaHalf = static_cast<float>(0.5 / std::max(1.0, dpr));
+    const float pad = static_cast<float>(1.0 / std::max(1.0, dpr));
+
+    const PremulRgba fillP = toPremul(fill);
+    const PremulRgba borderP = toPremul(border);
+
+    const float bw = (borderP.a > 0.0f && borderWidth > 0.0) ? static_cast<float>(borderWidth) : 0.0f;
+    const float curveFlag = (curve == CornerCurve::Continuous) ? 1.0f : 0.0f;
+
+    const float x0 = -pad;
+    const float y0 = -pad;
+    const float x1 = static_cast<float>(w) + pad;
+    const float y1 = static_cast<float>(h) + pad;
+
+    const float lx0 = -halfW - pad;
+    const float ly0 = -halfH - pad;
+    const float lx1 = halfW + pad;
+    const float ly1 = halfH + pad;
+
+    ContinuousRectVertex base{};
+    base.halfW = halfW;
+    base.halfH = halfH;
+    base.rTL = static_cast<float>(radii.topLeft);
+    base.rTR = static_cast<float>(radii.topRight);
+    base.rBR = static_cast<float>(radii.bottomRight);
+    base.rBL = static_cast<float>(radii.bottomLeft);
+    base.fR = fillP.r; base.fG = fillP.g; base.fB = fillP.b; base.fA = fillP.a;
+    base.bR = borderP.r; base.bG = borderP.g; base.bB = borderP.b; base.bA = borderP.a;
+    base.borderW = bw;
+    base.aaHalf = aaHalf;
+    base.curve = curveFlag;
+    base.pad = 0.0f;
+
+    auto* v = static_cast<ContinuousRectVertex*>(geometry()->vertexData());
+    v[0] = base; v[0].x = x0; v[0].y = y0; v[0].lx = lx0; v[0].ly = ly0;
+    v[1] = base; v[1].x = x1; v[1].y = y0; v[1].lx = lx1; v[1].ly = ly0;
+    v[2] = base; v[2].x = x1; v[2].y = y1; v[2].lx = lx1; v[2].ly = ly1;
+    v[3] = base; v[3].x = x0; v[3].y = y1; v[3].lx = lx0; v[3].ly = ly1;
+
     markDirty(QSGNode::DirtyGeometry);
   }
 
 private:
-  QSGVertexColorMaterial m_mat;
+  ContinuousRectMaterial m_mat;
 };
 
 } // namespace
@@ -428,7 +456,7 @@ void ContinuousRect::geometryChange(const QRectF& newGeo, const QRectF& oldGeo) 
 void ContinuousRect::itemChange(ItemChange change, const ItemChangeData& value) {
   QQuickItem::itemChange(change, value);
   if (change == ItemDevicePixelRatioHasChanged || change == ItemSceneChange) {
-    const qreal dpr = window() ? window()->effectiveDevicePixelRatio() : 1.0;
+    const qreal dpr = itemDpr(this);
     if (!qFuzzyCompare(m_lastDpr, dpr)) {
       m_lastDpr = dpr;
       m_dirty = true;
@@ -453,7 +481,7 @@ QSGNode* ContinuousRect::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
     m_dirty = true;
   }
 
-  const double dpr = window() ? std::max(1.0, window()->effectiveDevicePixelRatio()) : 1.0;
+  const double dpr = std::max<qreal>(1.0, itemDpr(this));
   if (!qFuzzyCompare(m_lastDpr, dpr)) {
     m_lastDpr = dpr;
     m_dirty = true;
@@ -462,94 +490,8 @@ QSGNode* ContinuousRect::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
   if (!m_dirty) return node;
   m_dirty = false;
 
-  const CornerRadii4 radii = cornerRadii();
-  const bool isSharp = (radii.topLeft <= 0.01 && radii.topRight <= 0.01 &&
-                        radii.bottomRight <= 0.01 && radii.bottomLeft <= 0.01);
-
-  std::vector<QSGGeometry::ColoredPoint2D> verts;
-  const PremulColor fillC = toPremul(m_color);
-  const PremulColor fillZero{0, 0, 0, 0};
-  const double aaHalf = 0.5 / dpr; // exact 1-physical-pixel analytic AA feather
-
-  if (isSharp && !hasBorder) {
-    // Fast-path: sharp axis-aligned solid rectangle (2 triangles, 6 vertices).
-    verts.reserve(6);
-    pushQuad(verts,
-             Pt2{0.0, 0.0}, fillC,
-             Pt2{w, 0.0},   fillC,
-             Pt2{w, h},     fillC,
-             Pt2{0.0, h},   fillC);
-    node->setVertices(verts);
-    return node;
-  }
-
-  const auto poly = buildContour(0.0, 0.0, w, h, radii, m_curve, dpr);
-  const std::size_t n = poly.size();
-  if (n < 3) {
-    node->setVertices(verts);
-    return node;
-  }
-  const auto normals = computeOutwardNormals(poly);
-  const Pt2 center{w * 0.5, h * 0.5};
-
-  // Shrink slightly inward for the solid interior so the 1px AA fringe straddles the exact boundary.
-  const double maxHalf = std::min(w, h) * 0.5;
-  const double inOff = std::min(aaHalf, maxHalf * 0.25);
-
-  if (hasFill) {
-    verts.reserve(n * 9 + (hasBorder ? n * 18 : 0));
-    // 1) Interior solid triangle fan
-    for (std::size_t i = 0; i < n; ++i) {
-      const std::size_t j = (i + 1) % n;
-      const Pt2 a{poly[i].x - normals[i].x * inOff, poly[i].y - normals[i].y * inOff};
-      const Pt2 b{poly[j].x - normals[j].x * inOff, poly[j].y - normals[j].y * inOff};
-      pushTri(verts, center, fillC, a, fillC, b, fillC);
-    }
-    // 2) Outer 1-physical-pixel analytic AA feather ring
-    for (std::size_t i = 0; i < n; ++i) {
-      const std::size_t j = (i + 1) % n;
-      const Pt2 inA{poly[i].x - normals[i].x * inOff, poly[i].y - normals[i].y * inOff};
-      const Pt2 inB{poly[j].x - normals[j].x * inOff, poly[j].y - normals[j].y * inOff};
-      const Pt2 outA{poly[i].x + normals[i].x * aaHalf, poly[i].y + normals[i].y * aaHalf};
-      const Pt2 outB{poly[j].x + normals[j].x * aaHalf, poly[j].y + normals[j].y * aaHalf};
-      pushQuad(verts, inA, fillC, inB, fillC, outB, fillZero, outA, fillZero);
-    }
-  }
-
-  if (hasBorder) {
-    const double bw = std::min(m_borderWidth, maxHalf);
-    const PremulColor bc = toPremul(m_borderColor);
-    const PremulColor bZero{0, 0, 0, 0};
-
-    // Border occupies [0 .. bw] inward from the outer contour, with crisp 1px AA on both edges.
-    const double outerIn = std::min(aaHalf, bw * 0.4);
-    const double innerOut = std::max(outerIn, bw - aaHalf);
-    const double innerIn = std::min(maxHalf, bw + aaHalf);
-
-    for (std::size_t i = 0; i < n; ++i) {
-      const std::size_t j = (i + 1) % n;
-      const Pt2 nA = normals[i];
-      const Pt2 nB = normals[j];
-
-      const Pt2 oOutA{poly[i].x + nA.x * aaHalf, poly[i].y + nA.y * aaHalf};
-      const Pt2 oOutB{poly[j].x + nB.x * aaHalf, poly[j].y + nB.y * aaHalf};
-      const Pt2 oInA{poly[i].x - nA.x * outerIn, poly[i].y - nA.y * outerIn};
-      const Pt2 oInB{poly[j].x - nB.x * outerIn, poly[j].y - nB.y * outerIn};
-      const Pt2 iOutA{poly[i].x - nA.x * innerOut, poly[i].y - nA.y * innerOut};
-      const Pt2 iOutB{poly[j].x - nB.x * innerOut, poly[j].y - nB.y * innerOut};
-      const Pt2 iInA{poly[i].x - nA.x * innerIn, poly[i].y - nA.y * innerIn};
-      const Pt2 iInB{poly[j].x - nB.x * innerIn, poly[j].y - nB.y * innerIn};
-
-      // Outer AA feather -> solid border band -> inner AA feather
-      pushQuad(verts, oInA, bc, oInB, bc, oOutB, bZero, oOutA, bZero);
-      if (innerOut > outerIn + 1e-4) {
-        pushQuad(verts, iOutA, bc, iOutB, bc, oInB, bc, oInA, bc);
-      }
-      pushQuad(verts, iInA, bZero, iInB, bZero, iOutB, bc, iOutA, bc);
-    }
-  }
-
-  node->setVertices(verts);
+  const CornerRadii4 clamped = resolveClampedRadii(w, h, cornerRadii());
+  node->updateQuad(w, h, clamped, m_color, m_borderColor, m_borderWidth, dpr, m_curve);
   return node;
 }
 
