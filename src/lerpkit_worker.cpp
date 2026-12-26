@@ -173,14 +173,15 @@ QString defaultAppIdFor(const QString& appName) {
 
 int main(int argc, char* argv[]) {
   if (argc < 2) {
-    std::fprintf(stderr, "Usage: lerpkit-worker <socket-path> | --standalone <app-name> [args...]\n");
+    std::fprintf(stderr, "Usage: lerpkit-worker <socket-path> | --standalone[-wait] <app-name> [args...]\n");
     return 2;
   }
 
   // Standalone fallback mode: dlopen allowlisted liblerpkit-<app>.so directly when pool is down.
-  if (std::strcmp(argv[1], "--standalone") == 0) {
+  const bool standaloneWait = (std::strcmp(argv[1], "--standalone-wait") == 0);
+  if (standaloneWait || std::strcmp(argv[1], "--standalone") == 0) {
     if (argc < 3) {
-      std::fprintf(stderr, "Usage: lerpkit-worker --standalone <app-name> [args...]\n");
+      std::fprintf(stderr, "Usage: lerpkit-worker --standalone[-wait] <app-name> [args...]\n");
       return 2;
     }
     const QByteArray appName(argv[2]);
@@ -216,7 +217,7 @@ int main(int argc, char* argv[]) {
     for (int i = 3; i < argc; ++i) {
       if (argv[i] && argv[i][0] != '-') extraPaths.emplace_back(argv[i]);
     }
-    const auto rep = lerpos::runtime::applyAppSandbox(appName.toStdString(), extraPaths);
+    const auto rep = lerp::kit::runtime::applyAppSandbox(appName.toStdString(), extraPaths);
     if (!rep.applied && !rep.isUnrestrictedProfile()) {
       std::fprintf(stderr, "lerpkit-worker: sandbox enforcement failed for '%s': %s\n",
                    appName.constData(), rep.detail.c_str());
@@ -230,7 +231,17 @@ int main(int argc, char* argv[]) {
     lerp::kit::Window* win = createFn(static_cast<int>(appArgv.size()) - 1, appArgv.data());
     if (!win) return 1;
     win->show();
-    return app.exec();
+    const int rc = app.exec();
+    if (standaloneWait) {
+      if (win->hasModalResult()) {
+        const QByteArray res = win->modalResult().toUtf8();
+        std::fprintf(stdout, "%s\n", res.constData());
+        std::fflush(stdout);
+        return 0;
+      }
+      return 1;
+    }
+    return rc;
   }
 
   const QString sockPath = QString::fromLocal8Bit(argv[1]);
@@ -365,7 +376,7 @@ int main(int argc, char* argv[]) {
       registerHostPortalAsync(appId, &app);
       moveToSystemdScopeAsync(appStr, appId, &app);
 
-      const auto rep = lerpos::runtime::applyAppSandbox(appName.toStdString());
+      const auto rep = lerp::kit::runtime::applyAppSandbox(appName.toStdString());
       std::fprintf(stderr, "lerpkit-worker: sandbox app=%s profile=%s (%s)\n",
                    appName.constData(), rep.profile.c_str(), rep.detail.c_str());
       if (!rep.applied && !rep.isUnrestrictedProfile()) {

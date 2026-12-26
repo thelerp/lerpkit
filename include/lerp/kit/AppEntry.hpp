@@ -6,11 +6,11 @@
 #include <QGuiApplication>
 #include <QString>
 
-// Dual-mode entry point for pure C++23 LerpKit apps:
+// Dual-mode entry point for LerpKit apps:
 //  - Built with -DLERPKIT_PLUGIN -> exports `lerpkit_create_window(int argc, char* argv[])`
-//    for zero-QQmlEngine pre-warmed execution inside `lerpkit-worker`.
-//  - Built standalone -> tries `lerpkit-pool` first (~31 ms isolated launch), falling back
-//    transparently to standalone execution anywhere on Linux (or when `--standalone` is passed).
+//    for pre-warmed execution inside `lerpkit-worker`.
+//  - Built standalone -> tries `lerpkit-pool` first, falling back to standalone execution
+//    (or when `--standalone` is passed).
 #ifdef LERPKIT_PLUGIN
 #define LERPKIT_APP_ENTRY(APP_NAME_LIT, APP_ID_LIT, TITLE_LIT, CTRL_TYPE)             \
   extern "C" lerp::kit::Window* lerpkit_create_window(int argc, char* argv[]) {     \

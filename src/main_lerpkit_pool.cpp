@@ -148,7 +148,8 @@ Worker spawnStandby(const std::string& workerBin, const std::string& workerDir, 
     const int oomFd = ::open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
     if (oomFd >= 0) {
       const char z[] = "0\n";
-      (void)::write(oomFd, z, sizeof(z) - 1);
+      const ssize_t written = ::write(oomFd, z, sizeof(z) - 1);
+      (void)written;
       ::close(oomFd);
     }
     if (workerBin.find('/') != std::string::npos) {
@@ -332,7 +333,8 @@ int main(int argc, char* argv[]) {
     }
     if (tmrFd >= 0 && (pfds[2].revents & POLLIN)) {
       std::uint64_t exp = 0;
-      (void)::read(tmrFd, &exp, sizeof(exp));
+      const ssize_t n = ::read(tmrFd, &exp, sizeof(exp));
+      (void)n;
     }
     if (stop || !(pfds[0].revents & POLLIN)) continue;
 

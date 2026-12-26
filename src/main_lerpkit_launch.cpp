@@ -1,12 +1,13 @@
-// lerpkit-launch: Zero-Qt ~32 KB POSIX launcher for compiled lerpkit apps.
-// Sends strict appName ONLY to lerpkit-pool (~10-14 ms IPC / ~31-35 ms mapped!),
-// falling back transparently to exec'ing lerp-<app>-compiled --standalone if no pool is running.
+// lerpkit-launch: Minimal POSIX launcher for compiled lerpkit apps.
+// Dispatches appName to lerpkit-pool, falling back to standalone execution if no pool is running.
 #include "IpcUtil.hpp"
+#include "lerp/kit/Safety.hpp"
 
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
@@ -14,21 +15,14 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
 
 using lerp::kit::ipc::isValidAppName;
 using lerp::kit::ipc::poolSocketPath;
-
-bool sendAll(int fd, const char* data, std::size_t len) {
-  return lerp::kit::ipc::sendAll(fd, std::string_view(data, len));
-}
-
-bool recvLine(int fd, std::string& out, std::size_t maxLen = 256) {
-  out = lerp::kit::ipc::recvLine(fd, maxLen);
-  return !out.empty();
-}
 
 std::string findSibling(const std::string& filename) {
   namespace fs = std::filesystem;
@@ -49,19 +43,24 @@ std::string findSibling(const std::string& filename) {
 
 std::string appNameFromArgv0(const char* argv0) {
   if (!argv0 || !*argv0) return {};
+  static constexpr std::array<std::pair<std::string_view, std::string_view>, 12> kArgv0Map = {{
+      {"lerp-calc",     "calc"},
+      {"lerp-files",    "files"},
+      {"lerp-edit",     "edit"},
+      {"lerp-sysmon",   "sysmon"},
+      {"lerp-view",     "view"},
+      {"lerp-docs",     "docs"},
+      {"lerp-archive",  "archive"},
+      {"lerp-fonts",    "fonts"},
+      {"lerp-media",    "media"},
+      {"lerp-settings", "settings"},
+      {"lerp-chooser",  "chooser"},
+      {"lerp-capture",  "capture"},
+  }};
   const std::string base = std::filesystem::path(argv0).filename().string();
-  if (base == "lerp-calc" || base == "lerp-calc-qml") return "calc";
-  if (base == "lerp-files" || base == "lerp-files-qml") return "files";
-  if (base == "lerp-edit" || base == "lerp-edit-qml") return "edit";
-  if (base == "lerp-sysmon") return "sysmon";
-  if (base == "lerp-view") return "view";
-  if (base == "lerp-docs") return "docs";
-  if (base == "lerp-archive") return "archive";
-  if (base == "lerp-fonts") return "fonts";
-  if (base == "lerp-media") return "media";
-  if (base == "lerp-settings" || base == "lerp-settings-next") return "settings";
-  if (base == "lerp-chooser") return "chooser";
-  if (base == "lerp-capture") return "capture";
+  for (const auto& [exe, app] : kArgv0Map) {
+    if (base == exe) return std::string(app);
+  }
   return {};
 }
 
@@ -100,24 +99,23 @@ int main(int argc, char* argv[]) {
   auto sendToSock = [](const std::string& targetSock, const std::string& payload, std::string& outResp,
                        int recvTimeoutSec) -> bool {
     if (targetSock.size() >= sizeof(sockaddr_un::sun_path)) return false;
-    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return false;
+    lerp::kit::UniqueFd fd(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    if (!fd) return false;
     timeval stv{4, 0};
-    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+    ::setsockopt(fd.get(), SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
     if (recvTimeoutSec > 0) {
       timeval rtv{recvTimeoutSec, 0};
-      ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+      ::setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
     }
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     std::strncpy(addr.sun_path, targetSock.c_str(), sizeof(addr.sun_path) - 1);
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-      ::close(fd);
+    if (::connect(fd.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
       return false;
     }
-    const bool ok = sendAll(fd, payload.data(), payload.size()) && recvLine(fd, outResp, 4096);
-    ::close(fd);
-    return ok;
+    if (!lerp::kit::ipc::sendAll(fd.get(), payload)) return false;
+    outResp = lerp::kit::ipc::recvLine(fd.get(), 4096);
+    return !outResp.empty();
   };
 
   if (!waitMode && arg == "--ping") {
@@ -159,6 +157,18 @@ int main(int argc, char* argv[]) {
         }
         return 1; // CANCEL
       }
+      return 1;
+    }
+    // Pool is unavailable (e.g. running on GNOME/KDE/Sway): fall back to standalone worker.
+    const std::string workerBin = findSibling("lerpkit-worker");
+    if (!workerBin.empty()) {
+      std::vector<char*> args;
+      args.push_back(const_cast<char*>(workerBin.c_str()));
+      args.push_back(const_cast<char*>("--standalone-wait"));
+      args.push_back(const_cast<char*>(arg.c_str()));
+      for (int i = argIdx + 1; i < argc; ++i) args.push_back(argv[i]);
+      args.push_back(nullptr);
+      ::execv(workerBin.c_str(), args.data());
     }
     return 1;
   }

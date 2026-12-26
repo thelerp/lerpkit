@@ -151,7 +151,7 @@ private:
         .version = QStringLiteral("1.0"),
         .developerName = QStringLiteral("Lerp Project"),
         .summary = QStringLiteral("Native desktop UI toolkit for Lerp OS."),
-        .website = QStringLiteral("https://lerpos.dev"),
+        .website = QStringLiteral("https://lerp.org"),
         .license = QStringLiteral("MIT"),
         .credits = {QStringLiteral("Lerp Core")},
     });
