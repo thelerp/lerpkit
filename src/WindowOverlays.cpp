@@ -1,4 +1,3 @@
-// LerpKit Window Overlays: OverlayLayer, PopupMenu, Toast Notifications & Shortcuts Sheet.
 #include "lerp/kit/LerpKit.hpp"
 #include "lerp/kit/Components.hpp"
 #include "MotionAndShadow.hpp"
@@ -49,22 +48,19 @@ WindowMotionState& motionStateFor(Window* win) {
   return it->second;
 }
 
-void destroyQuickItemNow(QPointer<QQuickItem>& item) {
+void retireItemNow(QQuickItem* item) {
   if (!item) return;
-  QQuickItem* dead = item;
-  item = nullptr;
-  dead->setVisible(false);
-  dead->setParentItem(nullptr);
-  dead->deleteLater();
+  item->setVisible(false);
+  item->setParentItem(nullptr);
+  item->deleteLater();
 }
 
-void destroyShadowNow(QPointer<detail::DropShadowItem>& sh) {
-  if (!sh) return;
-  detail::DropShadowItem* dead = sh;
-  sh = nullptr;
-  dead->setVisible(false);
-  dead->setParentItem(nullptr);
-  dead->deleteLater();
+template <typename Item>
+void destroyItemNow(QPointer<Item>& item) {
+  if (!item) return;
+  Item* dead = item;
+  item = nullptr;
+  retireItemNow(dead);
 }
 
 QPointF placeMenuAtCursor(QPointF requested, qreal cw, qreal ch, qreal winW, qreal winH,
@@ -128,18 +124,16 @@ void Window::showOverlay(QQuickItem* content, QPointF pos, bool modalBackdrop, s
   detail::stopTaggedAnim(this, "overlay_close");
   detail::stopTaggedAnim(this, "scrim_open");
   detail::stopTaggedAnim(this, "scrim_close");
-  destroyQuickItemNow(st.closingOverlay);
-  destroyShadowNow(st.closingOverlayShadow);
+  destroyItemNow(st.closingOverlay);
+  destroyItemNow(st.closingOverlayShadow);
 
   // If replacing an active overlay, tear it down immediately without exit delay.
   if (m_overlayContent) {
     hidePopupMenu();
     QQuickItem* prev = m_overlayContent;
     m_overlayContent = nullptr;
-    destroyShadowNow(st.overlayShadow);
-    prev->setVisible(false);
-    prev->setParentItem(nullptr);
-    prev->deleteLater();
+    destroyItemNow(st.overlayShadow);
+    retireItemNow(prev);
     if (auto cb = std::exchange(m_onOverlayDismiss, {})) cb();
   }
   if (!content) {
@@ -226,8 +220,8 @@ void Window::hideOverlay() {
   detail::stopTaggedAnim(this, "overlay_close");
   detail::stopTaggedAnim(this, "scrim_open");
   detail::stopTaggedAnim(this, "scrim_close");
-  destroyQuickItemNow(st.closingOverlay);
-  destroyShadowNow(st.closingOverlayShadow);
+  destroyItemNow(st.closingOverlay);
+  destroyItemNow(st.closingOverlayShadow);
 
   QQuickItem* dead = m_overlayContent;
   detail::DropShadowItem* deadShadow = st.overlayShadow;
@@ -261,25 +255,19 @@ void Window::hideOverlay() {
         }
       },
       [self, safeDead, safeShadow, safeScrim]() {
-        if (self) {
-          auto& s = motionStateFor(self);
+        if (auto* w = self.data()) {
+          auto& s = motionStateFor(w);
           if (s.closingOverlay == safeDead) s.closingOverlay = nullptr;
           if (s.closingOverlayShadow == safeShadow) s.closingOverlayShadow = nullptr;
-          if (!self->m_overlayContent && safeScrim) {
-            safeScrim->setVisible(false);
-            safeScrim->setOpacity(1.0);
+          if (!w->m_overlayContent) {
+            if (auto* sc = safeScrim.data()) {
+              sc->setVisible(false);
+              sc->setOpacity(1.0);
+            }
           }
         }
-        if (safeDead) {
-          safeDead->setVisible(false);
-          safeDead->setParentItem(nullptr);
-          safeDead->deleteLater();
-        }
-        if (safeShadow) {
-          safeShadow->setVisible(false);
-          safeShadow->setParentItem(nullptr);
-          safeShadow->deleteLater();
-        }
+        if (auto* deadItem = safeDead.data()) retireItemNow(deadItem);
+        retireItemNow(safeShadow.data());
       });
 
   if (auto cb = std::exchange(m_onOverlayDismiss, {})) cb();
@@ -289,16 +277,14 @@ void Window::showPopupMenu(QQuickItem* content, QPointF pos, std::function<void(
   auto& st = motionStateFor(this);
   detail::stopTaggedAnim(this, "popup_open");
   detail::stopTaggedAnim(this, "popup_close");
-  destroyQuickItemNow(st.closingPopup);
-  destroyShadowNow(st.closingPopupShadow);
+  destroyItemNow(st.closingPopup);
+  destroyItemNow(st.closingPopupShadow);
 
   if (m_popupContent) {
     QQuickItem* prev = m_popupContent;
     m_popupContent = nullptr;
-    destroyShadowNow(st.popupShadow);
-    prev->setVisible(false);
-    prev->setParentItem(nullptr);
-    prev->deleteLater();
+    destroyItemNow(st.popupShadow);
+    retireItemNow(prev);
     if (auto cb = std::exchange(m_onPopupDismiss, {})) cb();
   }
   if (!content) {
@@ -354,8 +340,8 @@ void Window::hidePopupMenu() {
   auto& st = motionStateFor(this);
   detail::stopTaggedAnim(this, "popup_open");
   detail::stopTaggedAnim(this, "popup_close");
-  destroyQuickItemNow(st.closingPopup);
-  destroyShadowNow(st.closingPopupShadow);
+  destroyItemNow(st.closingPopup);
+  destroyItemNow(st.closingPopupShadow);
 
   QQuickItem* dead = m_popupContent;
   detail::DropShadowItem* deadShadow = st.popupShadow;
@@ -388,16 +374,8 @@ void Window::hidePopupMenu() {
           if (s.closingPopup == safeDead) s.closingPopup = nullptr;
           if (s.closingPopupShadow == safeShadow) s.closingPopupShadow = nullptr;
         }
-        if (safeDead) {
-          safeDead->setVisible(false);
-          safeDead->setParentItem(nullptr);
-          safeDead->deleteLater();
-        }
-        if (safeShadow) {
-          safeShadow->setVisible(false);
-          safeShadow->setParentItem(nullptr);
-          safeShadow->deleteLater();
-        }
+        retireItemNow(safeDead.data());
+        retireItemNow(safeShadow.data());
       });
 
   if (auto cb = std::exchange(m_onPopupDismiss, {})) cb();
@@ -459,9 +437,9 @@ void Window::showToast(const QString& text, ToastTone tone, int durationMs,
   auto& st = motionStateFor(this);
   detail::stopTaggedAnim(this, "toast_open");
   detail::stopTaggedAnim(this, "toast_close");
-  destroyQuickItemNow(st.closingToast);
-  destroyShadowNow(st.closingToastShadow);
-  destroyShadowNow(st.toastShadow);
+  destroyItemNow(st.closingToast);
+  destroyItemNow(st.closingToastShadow);
+  destroyItemNow(st.toastShadow);
 
   auto* shadow = new detail::DropShadowItem(detail::ShadowLevel::Toast, Tokens::Radius::Lg, contentItem());
   shadow->setParent(contentItem());
@@ -498,8 +476,8 @@ void Window::hideToast() {
   auto& st = motionStateFor(this);
   detail::stopTaggedAnim(this, "toast_open");
   detail::stopTaggedAnim(this, "toast_close");
-  destroyQuickItemNow(st.closingToast);
-  destroyShadowNow(st.closingToastShadow);
+  destroyItemNow(st.closingToast);
+  destroyItemNow(st.closingToastShadow);
 
   FlexItem* dead = m_toastItem;
   detail::DropShadowItem* deadShadow = st.toastShadow;
@@ -529,16 +507,8 @@ void Window::hideToast() {
           if (s.closingToast == safeDead) s.closingToast = nullptr;
           if (s.closingToastShadow == safeShadow) s.closingToastShadow = nullptr;
         }
-        if (safeDead) {
-          safeDead->setVisible(false);
-          safeDead->setParentItem(nullptr);
-          safeDead->deleteLater();
-        }
-        if (safeShadow) {
-          safeShadow->setVisible(false);
-          safeShadow->setParentItem(nullptr);
-          safeShadow->deleteLater();
-        }
+        retireItemNow(safeDead.data());
+        retireItemNow(safeShadow.data());
       });
 }
 

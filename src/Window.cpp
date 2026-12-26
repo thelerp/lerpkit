@@ -1,12 +1,14 @@
 // LerpKit Window Core: 8-Edge CSD Resize, Header Bar, WindowControls, LayerShell, Events & Runtime Pool.
 #include "lerp/kit/LerpKit.hpp"
+#include "lerp/kit/Safety.hpp"
 #include "lerp/kit/Components.hpp"
+#include "lerp/kit/Glass.hpp"
 #include "IpcUtil.hpp"
 #include "MotionAndShadow.hpp"
 #include "PrivateHelpers.hpp"
 
 #include "LayerShell.hpp"
-#include "SharedRenderLoop.hpp"
+#include "SharedRenderLoopApi.hpp"
 #include "WaylandAppId.hpp"
 
 #include <QCloseEvent>
@@ -18,8 +20,6 @@
 #include <QResizeEvent>
 #include <QSurfaceFormat>
 #include <QWheelEvent>
-
-#include <QtQuick/private/qquickevents_p_p.h>
 
 #include <algorithm>
 #include <cmath>
@@ -44,7 +44,11 @@ Window::Window(const WindowConfig& cfg)
   setTitle(cfg.title);
   resize(cfg.width, cfg.height);
   setMinimumSize(QSize(cfg.minWidth, cfg.minHeight));
-  const QColor initBg = resolveColor(m_frameBgRole);
+  const bool blurSupported = BackdropBlur::protocolAvailable();
+  const QColor initBg =
+      (!cfg.layerShell.enabled && m_frameBgRole == ColorRole::Transparent && !blurSupported)
+          ? resolveColor(ColorRole::WindowBg)
+          : resolveColor(m_frameBgRole);
   const bool initOpaque = !cfg.layerShell.enabled && initBg.alpha() == 255;
   if (initOpaque) {
     QSurfaceFormat fmt = format();
@@ -56,26 +60,12 @@ Window::Window(const WindowConfig& cfg)
     setFlags(Qt::Window | Qt::FramelessWindowHint);
   }
   if (cfg.layerShell.enabled) {
-    lerpos::runtime::LayerShellParams ls;
+    LayerSurfaceConfig ls = cfg.layerShell;
     ls.enabled = true;
-    ls.layerNamespace = cfg.layerShell.layerNamespace;
-    ls.screenName = cfg.layerShell.screenName;
-    ls.layer = static_cast<int>(cfg.layerShell.layer);
-    ls.anchorTop = cfg.layerShell.anchorTop;
-    ls.anchorBottom = cfg.layerShell.anchorBottom;
-    ls.anchorLeft = cfg.layerShell.anchorLeft;
-    ls.anchorRight = cfg.layerShell.anchorRight;
-    ls.exclusiveZone = cfg.layerShell.exclusiveZone;
-    ls.marginTop = cfg.layerShell.marginTop;
-    ls.marginBottom = cfg.layerShell.marginBottom;
-    ls.marginLeft = cfg.layerShell.marginLeft;
-    ls.marginRight = cfg.layerShell.marginRight;
-    ls.keyboard = static_cast<int>(cfg.layerShell.keyboard);
-    ls.explicitSize = cfg.layerShell.explicitSize;
-    lerpos::runtime::applyLayerShell(this, ls);
+    runtime::applyLayerShell(this, ls);
   } else if (!cfg.appId.isEmpty()) {
-    lerpos::runtime::bindWaylandAppId(this, cfg.appId);
-    lerpos::runtime::applyWaylandAppIdNow(this, cfg.appId);
+    runtime::bindWaylandAppId(this, cfg.appId);
+    runtime::applyWaylandAppIdNow(this, cfg.appId);
   }
 
   auto* bg = new detail::ContinuousRect(contentItem());
@@ -95,23 +85,23 @@ Window::Window(const WindowConfig& cfg)
   m_headerBar->setPadding(0.0, 10.0);
   m_headerBar->setAlign(FlexAlign::Center);
   m_headerBar->setMinHeight(cfg.showHeader ? cfg.headerHeight : 0.0);
-  m_headerBar->setSpacing(8.0);
+  m_headerBar->setSpacing(Tokens::Space::Sm);
   m_headerBar->setVisible(cfg.showHeader);
 
   if (cfg.showHeader) {
-    auto* dragArea = new QQuickMouseArea(m_headerBar);
+    auto* dragArea = new detail::PointerArea(m_headerBar);
     dragArea->setZ(-1);
-    connect(dragArea, &QQuickMouseArea::pressed, this, [this](QQuickMouseEvent*) {
+    connect(dragArea, &detail::PointerArea::pressed, this, [this](QPointF, Qt::MouseButton, Qt::KeyboardModifiers) {
       startSystemMove();
     });
-    connect(dragArea, &QQuickMouseArea::doubleClicked, this, [this](QQuickMouseEvent*) {
+    connect(dragArea, &detail::PointerArea::doubleClicked, this, [this](QPointF, Qt::MouseButton, Qt::KeyboardModifiers) {
       toggleMaximize();
     });
     m_headerDrag = dragArea;
 
     m_headerLeft = new FlexItem(FlexDirection::Row);
     m_headerLeft->setAlign(FlexAlign::Center);
-    m_headerLeft->setSpacing(8.0);
+    m_headerLeft->setSpacing(Tokens::Space::Sm);
     m_headerBar->addChild(m_headerLeft, 1.0);
 
     m_headerCenter = new FlexItem(FlexDirection::Row, m_headerBar);
@@ -139,24 +129,24 @@ Window::Window(const WindowConfig& cfg)
   m_rootCol->addChild(m_content, 1.0);
 
   // OverlayLayer (hosts ContextMenu, ComboBox popups, Popovers, Modal Dialogs)
-  auto* scrim = new QQuickRectangle(contentItem());
+  auto* scrim = new detail::ContinuousRect(contentItem());
   scrim->setZ(900);
   scrim->setVisible(false);
   m_overlayScrim = scrim;
 
-  auto* catcher = new QQuickMouseArea(contentItem());
+  auto* catcher = new detail::PointerArea(contentItem());
   catcher->setZ(901);
   catcher->setVisible(false);
   catcher->setAcceptedButtons(Qt::AllButtons);
-  connect(catcher, &QQuickMouseArea::pressed, this, [this](QQuickMouseEvent*) { hideOverlay(); });
+  connect(catcher, &detail::PointerArea::pressed, this, [this](QPointF, Qt::MouseButton, Qt::KeyboardModifiers) { hideOverlay(); });
   m_overlayClickCatcher = catcher;
 
   // 2nd-tier PopupMenu catcher above OverlayLayer (ContextMenus / ComboBox dropdowns).
-  auto* popupCatcher = new QQuickMouseArea(contentItem());
+  auto* popupCatcher = new detail::PointerArea(contentItem());
   popupCatcher->setZ(950);
   popupCatcher->setVisible(false);
   popupCatcher->setAcceptedButtons(Qt::AllButtons);
-  connect(popupCatcher, &QQuickMouseArea::pressed, this, [this](QQuickMouseEvent*) { hidePopupMenu(); });
+  connect(popupCatcher, &detail::PointerArea::pressed, this, [this](QPointF, Qt::MouseButton, Qt::KeyboardModifiers) { hidePopupMenu(); });
   m_popupClickCatcher = popupCatcher;
 
   connect(&Theme::instance(), &Theme::changed, this, &Window::syncChromeTheme);
@@ -185,9 +175,9 @@ void Window::toggleMaximize() {
 
 void Window::attachDragArea(QQuickItem* target) {
   if (!target) return;
-  if (target->property("_lerpDragAttached").toBool()) return;
-  target->setProperty("_lerpDragAttached", true);
-  auto* dragArea = new QQuickMouseArea(target);
+  if (target->property("_dragAttached").toBool()) return;
+  target->setProperty("_dragAttached", true);
+  auto* dragArea = new detail::PointerArea(target);
   dragArea->setZ(-1);
   dragArea->setSize(QSizeF(target->width(), target->height()));
   connect(target, &QQuickItem::widthChanged, dragArea, [target, dragArea]() {
@@ -196,10 +186,10 @@ void Window::attachDragArea(QQuickItem* target) {
   connect(target, &QQuickItem::heightChanged, dragArea, [target, dragArea]() {
     dragArea->setHeight(target->height());
   });
-  connect(dragArea, &QQuickMouseArea::pressed, this, [this](QQuickMouseEvent*) {
+  connect(dragArea, &detail::PointerArea::pressed, this, [this](QPointF, Qt::MouseButton, Qt::KeyboardModifiers) {
     startSystemMove();
   });
-  connect(dragArea, &QQuickMouseArea::doubleClicked, this, [this](QQuickMouseEvent*) {
+  connect(dragArea, &detail::PointerArea::doubleClicked, this, [this](QPointF, Qt::MouseButton, Qt::KeyboardModifiers) {
     toggleMaximize();
   });
 }
@@ -225,12 +215,16 @@ FlexItem* Window::createWindowControls() {
 
 void Window::syncChromeTheme() {
   auto* bg = asCRect(m_frameBg);
-  const QColor bgCol = resolveColor(m_frameBgRole);
+  const bool blurSupported = BackdropBlur::protocolAvailable();
+  const QColor bgCol =
+      (!m_layerShell.enabled && m_frameBgRole == ColorRole::Transparent && !blurSupported)
+          ? resolveColor(ColorRole::WindowBg)
+          : resolveColor(m_frameBgRole);
   const bool opaqueWin = !m_layerShell.enabled && bgCol.alpha() == 255;
   // Report opaque window clear color + explicit wl_surface opaque region so
   // hyprlerp skips Dual Kawase blur underneath opaque app bodies and occludes behind them.
   setColor(opaqueWin ? bgCol : Qt::transparent);
-  lerpos::runtime::applyWaylandOpaqueRegion(this, opaqueWin);
+  runtime::applyWaylandOpaqueRegion(this, opaqueWin);
   // Let the Wayland compositor (hyprlerp) own window corner rounding & single 1px border cleanly.
   bg->setVisible(!opaqueWin);
   bg->setRadius(0.0);
@@ -310,8 +304,8 @@ void Window::positionHeaderCenter() {
 
   // Optical center between m_headerCenterLeftInset (0 or docked sidebar width) and barW,
   // clamped cleanly between m_headerLeft and m_headerActions so long subtitles elide instead of overlapping.
-  const qreal minX = std::max<qreal>(12.0, m_headerLeft ? (m_headerLeft->x() + m_headerLeft->implicitWidth() + 12.0) : 12.0);
-  const qreal rightEdge = m_headerActions ? (m_headerActions->x() - 12.0) : (barW - 12.0);
+  const qreal minX = std::max<qreal>(Tokens::Space::Md, m_headerLeft ? (m_headerLeft->x() + m_headerLeft->implicitWidth() + Tokens::Space::Md) : Tokens::Space::Md);
+  const qreal rightEdge = m_headerActions ? (m_headerActions->x() - Tokens::Space::Md) : (barW - Tokens::Space::Md);
   const qreal availW = std::max<qreal>(0.0, rightEdge - minX);
   const qreal targetW = std::min(cw, availW);
   const qreal idealX = m_headerCenterLeftInset + (barW - m_headerCenterLeftInset - targetW) * 0.5;
@@ -330,7 +324,7 @@ void Window::addShortcut(const QKeySequence& seq, std::function<void()> cb) {
 }
 
 bool Window::isTextInputFocused() const {
-  return qobject_cast<QQuickTextInput*>(activeFocusItem()) != nullptr;
+  return qobject_cast<detail::TextInputItem*>(activeFocusItem()) != nullptr;
 }
 
 TextField* Window::focusedTextField() const {
@@ -353,23 +347,7 @@ void Window::setLayerShell(const LayerShellConfig& cfg) {
     if (cfg.explicitSize.isValid() && !(cfg.anchorLeft && cfg.anchorRight) && !(cfg.anchorTop && cfg.anchorBottom)) {
       resize(cfg.explicitSize);
     }
-    lerpos::runtime::LayerShellParams ls;
-    ls.enabled = true;
-    ls.layerNamespace = cfg.layerNamespace;
-    ls.screenName = cfg.screenName;
-    ls.layer = static_cast<int>(cfg.layer);
-    ls.anchorTop = cfg.anchorTop;
-    ls.anchorBottom = cfg.anchorBottom;
-    ls.anchorLeft = cfg.anchorLeft;
-    ls.anchorRight = cfg.anchorRight;
-    ls.exclusiveZone = cfg.exclusiveZone;
-    ls.marginTop = cfg.marginTop;
-    ls.marginBottom = cfg.marginBottom;
-    ls.marginLeft = cfg.marginLeft;
-    ls.marginRight = cfg.marginRight;
-    ls.keyboard = static_cast<int>(cfg.keyboard);
-    ls.explicitSize = cfg.explicitSize;
-    lerpos::runtime::applyLayerShell(this, ls);
+    runtime::applyLayerShell(this, cfg);
   }
 }
 
@@ -467,9 +445,12 @@ void Window::keyPressEvent(QKeyEvent* ev) {
   }
   const QKeyCombination pressed(mods, static_cast<Qt::Key>(ev->key()));
   const bool textFocused = isTextInputFocused();
-  const bool isTextEditShortcut = textFocused && (mods == Qt::ControlModifier) &&
-      (ev->key() == Qt::Key_C || ev->key() == Qt::Key_V || ev->key() == Qt::Key_X ||
-       ev->key() == Qt::Key_A || ev->key() == Qt::Key_Z || ev->key() == Qt::Key_Y);
+  const bool isTextEditShortcut = textFocused &&
+      ((mods == Qt::ControlModifier &&
+        (ev->key() == Qt::Key_C || ev->key() == Qt::Key_V || ev->key() == Qt::Key_X ||
+         ev->key() == Qt::Key_A || ev->key() == Qt::Key_Z || ev->key() == Qt::Key_Y ||
+         ev->key() == Qt::Key_W || ev->key() == Qt::Key_U || ev->key() == Qt::Key_K)) ||
+       (mods == (Qt::ControlModifier | Qt::ShiftModifier) && ev->key() == Qt::Key_Z));
   const bool isGlobalMod = (mods & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier)) != 0
       || ev->key() == Qt::Key_Escape
       || (ev->key() >= Qt::Key_F1 && ev->key() <= Qt::Key_F12);
@@ -528,21 +509,14 @@ void configureProcessDefaults() {
 }
 
 void installAndPrewarmSharedRhi() {
-  auto* loop = lerpos::runtime::installSharedRenderLoop(/*shareRenderContext=*/true);
+  runtime::installSharedRenderLoopShim(/*shareRenderContext=*/true, /*prewarm=*/false);
   {
     QFont appFont = QGuiApplication::font();
     appFont.setFamily(Theme::instance().fontFamily());
     Theme::configureUiFont(appFont);
     QGuiApplication::setFont(appFont);
-
-    volatile int h1 = QFontMetrics(Theme::instance().uiFont(Tokens::Type::Body)).height();
-    volatile int h2 = QFontMetrics(Theme::instance().monoFont(Tokens::Type::Label)).height();
-    Q_UNUSED(h1);
-    Q_UNUSED(h2);
   }
-  if (loop) {
-    loop->prewarmRhi();
-  }
+  runtime::installSharedRenderLoopShim(/*shareRenderContext=*/true, /*prewarm=*/true);
 }
 
 bool tryLaunchViaPool(const char* appName, int argc, char* argv[]) {
@@ -559,18 +533,17 @@ bool tryLaunchViaPool(const char* appName, int argc, char* argv[]) {
   const std::string sockPath = ipc::poolSocketPath();
   if (sockPath.size() >= sizeof(sockaddr_un::sun_path)) return false;
 
-  const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) return false;
+  UniqueFd fd(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+  if (!fd) return false;
   timeval tv{};
   tv.tv_sec = 2;
-  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  ::setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  ::setsockopt(fd.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
   sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
   std::strncpy(addr.sun_path, sockPath.c_str(), sizeof(addr.sun_path) - 1);
-  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-    ::close(fd);
+  if (::connect(fd.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
     return false;
   }
 
@@ -584,12 +557,10 @@ bool tryLaunchViaPool(const char* appName, int argc, char* argv[]) {
     }
   }
   payload.push_back('\n');
-  if (!ipc::sendAll(fd, payload)) {
-    ::close(fd);
+  if (!ipc::sendAll(fd.get(), payload)) {
     return false;
   }
-  const std::string resp = ipc::recvLine(fd, 256);
-  ::close(fd);
+  const std::string resp = ipc::recvLine(fd.get(), 256);
   return resp.rfind("OK", 0) == 0;
 }
 
