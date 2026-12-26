@@ -1,15 +1,18 @@
 // LerpKit Theme Singleton, Read-Only D-Bus Appearance Push & Semantic Color Palette.
 #include "lerp/kit/LerpKit.hpp"
 #include "lerp/kit/Components.hpp"
+#include "lerp/kit/Glass.hpp"
 #include "IconThemeEngine.hpp"
 
 #include <QCoreApplication>
+#include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
 #include <QDBusMessage>
 #include <QDBusPendingCall>
 #include <QDBusPendingCallWatcher>
 #include <QDBusServiceWatcher>
+#include <QDBusVariant>
 #include <QDir>
 #include <QFile>
 #include <QIcon>
@@ -55,6 +58,173 @@ QString resolveFallbackIconTheme() {
   return icon.isEmpty() ? QStringLiteral("Lerp") : icon;
 }
 
+// Parse GTK/GNOME font-name strings such as "Adwaita Sans 11" or "Inter Medium 10.5"
+// into the bare font family name ("Adwaita Sans", "Inter").
+QString parsePortalFontFamily(const QString& raw) {
+  QString s = raw.trimmed();
+  if (s.isEmpty()) return {};
+  QStringList parts = s.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+  // Strip trailing point/pixel size token (e.g. "11", "10.5", "11px").
+  if (!parts.isEmpty()) {
+    QString last = parts.last();
+    if (last.endsWith(QLatin1String("px"), Qt::CaseInsensitive) ||
+        last.endsWith(QLatin1String("pt"), Qt::CaseInsensitive)) {
+      last.chop(2);
+    }
+    bool ok = false;
+    last.toDouble(&ok);
+    if (ok) parts.removeLast();
+  }
+  static const QStringList kStyleWords = {
+      QStringLiteral("Regular"), QStringLiteral("Medium"),   QStringLiteral("SemiBold"),
+      QStringLiteral("DemiBold"), QStringLiteral("Bold"),    QStringLiteral("Light"),
+      QStringLiteral("Thin"),    QStringLiteral("Black"),    QStringLiteral("Italic"),
+      QStringLiteral("Oblique"), QStringLiteral("Condensed"), QStringLiteral("Book"),
+  };
+  while (parts.size() > 1 && kStyleWords.contains(parts.last(), Qt::CaseInsensitive)) {
+    parts.removeLast();
+  }
+  return parts.join(QLatin1Char(' ')).trimmed();
+}
+
+// Unwrap a QDBusVariant (potentially nested) into its underlying QVariant.
+QVariant unwrapDBusVariant(const QVariant& v) {
+  QVariant cur = v;
+  for (int i = 0; i < 4 && cur.userType() == qMetaTypeId<QDBusVariant>(); ++i) {
+    cur = cur.value<QDBusVariant>().variant();
+  }
+  return cur;
+}
+
+// Decode Freedesktop org.freedesktop.appearance accent-color "(ddd)" struct into QColor.
+QColor parsePortalAccentColor(const QVariant& raw) {
+  const QVariant v = unwrapDBusVariant(raw);
+  if (v.userType() != qMetaTypeId<QDBusArgument>()) return {};
+  const auto arg = v.value<QDBusArgument>();
+  if (arg.currentType() != QDBusArgument::StructureType) return {};
+  double r = -1.0;
+  double g = -1.0;
+  double b = -1.0;
+  arg.beginStructure();
+  if (!arg.atEnd()) arg >> r;
+  if (!arg.atEnd()) arg >> g;
+  if (!arg.atEnd()) arg >> b;
+  arg.endStructure();
+  if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) return {};
+  if (r < 0.0 || r > 1.0 || g < 0.0 || g > 1.0 || b < 0.0 || b > 1.0) return {};
+  return QColor::fromRgbF(static_cast<float>(r), static_cast<float>(g), static_cast<float>(b));
+}
+
+// Map a single Freedesktop XDG Settings Portal key into Theme's appearance map keys.
+void insertPortalEntry(const QString& ns, const QString& key, const QVariant& raw, QVariantMap& out) {
+  const QVariant v = unwrapDBusVariant(raw);
+  if (ns == QLatin1String("org.freedesktop.appearance")) {
+    if (key == QLatin1String("color-scheme")) {
+      const uint scheme = v.toUInt();
+      if (scheme == 1) out.insert(QStringLiteral("dark"), true);
+      else if (scheme == 2) out.insert(QStringLiteral("dark"), false);
+    } else if (key == QLatin1String("accent-color")) {
+      const QColor acc = parsePortalAccentColor(v);
+      out.insert(QStringLiteral("accent"), acc.isValid() ? acc.name(QColor::HexRgb) : QString());
+    } else if (key == QLatin1String("contrast")) {
+      out.insert(QStringLiteral("highContrast"), v.toUInt() == 1);
+    }
+  } else if (ns == QLatin1String("org.gnome.desktop.interface")) {
+    if (key == QLatin1String("color-scheme") && !out.contains(QStringLiteral("dark"))) {
+      const QString s = v.toString().trimmed();
+      if (s == QLatin1String("prefer-dark")) out.insert(QStringLiteral("dark"), true);
+      else if (s == QLatin1String("prefer-light") || s == QLatin1String("default"))
+        out.insert(QStringLiteral("dark"), false);
+    } else if (key == QLatin1String("font-name")) {
+      const QString fam = parsePortalFontFamily(v.toString());
+      if (!fam.isEmpty()) out.insert(QStringLiteral("fontSans"), fam);
+    } else if (key == QLatin1String("monospace-font-name")) {
+      const QString fam = parsePortalFontFamily(v.toString());
+      if (!fam.isEmpty()) out.insert(QStringLiteral("fontMono"), fam);
+    } else if (key == QLatin1String("icon-theme")) {
+      const QString icon = v.toString().trimmed();
+      if (!icon.isEmpty()) out.insert(QStringLiteral("iconTheme"), icon);
+    } else if (key == QLatin1String("enable-animations")) {
+      if (v.typeId() == QMetaType::Bool) out.insert(QStringLiteral("reduceMotion"), !v.toBool());
+    }
+  }
+}
+
+// Non-Lerp desktop fallback: subscribes to org.freedesktop.portal.Settings so LerpKit
+// apps automatically match GNOME / KDE / Cosmic dark mode, accent color, contrast,
+// animations, fonts, and icon theme whenever org.lerp.Settings is not running.
+class PortalThemeWatcher final : public QObject {
+  Q_OBJECT
+public:
+  using ApplyFn = std::function<void(const QVariantMap&)>;
+
+  PortalThemeWatcher(ApplyFn onDelta, QObject* parent)
+      : QObject(parent), m_onDelta(std::move(onDelta)) {
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected()) return;
+    bus.connect(QStringLiteral("org.freedesktop.portal.Desktop"),
+                QStringLiteral("/org/freedesktop/portal/desktop"),
+                QStringLiteral("org.freedesktop.portal.Settings"),
+                QStringLiteral("SettingChanged"),
+                this,
+                SLOT(onSettingChanged(QString, QString, QDBusVariant)));
+  }
+
+  void setLerpDaemonActive(bool active) noexcept { m_lerpDaemonActive = active; }
+
+  void hydrateAsync() {
+    if (m_lerpDaemonActive) return;
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    if (!bus.isConnected()) return;
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.portal.Desktop"),
+        QStringLiteral("/org/freedesktop/portal/desktop"),
+        QStringLiteral("org.freedesktop.portal.Settings"),
+        QStringLiteral("ReadAll"));
+    msg << QStringList{QStringLiteral("org.freedesktop.appearance"),
+                       QStringLiteral("org.gnome.desktop.interface")};
+    auto* w = new QDBusPendingCallWatcher(bus.asyncCall(msg, 1500), this);
+    connect(w, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher* call) {
+      call->deleteLater();
+      if (m_lerpDaemonActive) return;
+      const QDBusMessage reply = call->reply();
+      if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty()) return;
+      const QVariant first = reply.arguments().at(0);
+      if (first.userType() != qMetaTypeId<QDBusArgument>()) return;
+
+      // Reply signature is a{sa{sv}} (namespace -> key -> variant).
+      QVariantMap delta;
+      const auto outer = first.value<QDBusArgument>();
+      outer.beginMap();
+      while (!outer.atEnd()) {
+        QString ns;
+        QVariantMap entries;
+        outer.beginMapEntry();
+        outer >> ns;
+        outer >> entries;
+        outer.endMapEntry();
+        for (auto it = entries.cbegin(); it != entries.cend(); ++it) {
+          insertPortalEntry(ns, it.key(), it.value(), delta);
+        }
+      }
+      outer.endMap();
+      if (!delta.isEmpty() && m_onDelta) m_onDelta(delta);
+    });
+  }
+
+private slots:
+  void onSettingChanged(const QString& ns, const QString& key, const QDBusVariant& value) {
+    if (m_lerpDaemonActive) return;
+    QVariantMap delta;
+    insertPortalEntry(ns, key, value.variant(), delta);
+    if (!delta.isEmpty() && m_onDelta) m_onDelta(delta);
+  }
+
+private:
+  ApplyFn m_onDelta;
+  bool m_lerpDaemonActive = false;
+};
+
 } // namespace
 
 // Theme
@@ -64,7 +234,7 @@ Theme& Theme::instance() {
     s_theme = new Theme();
     if (auto* app = QCoreApplication::instance()) {
       s_theme->setParent(app);
-      QObject::connect(app, &QObject::destroyed, []() { s_theme = nullptr; });
+      QObject::connect(app, &QObject::destroyed, app, []() { s_theme = nullptr; });
     }
   }
   return *s_theme;
@@ -91,18 +261,30 @@ void Theme::connectSettingsDBus() {
   bus.connect(svc, path, iface, QStringLiteral("AppearanceChanged"),
               this, SLOT(onDBusAppearanceChanged(QVariantMap)));
 
+  auto* portal = new PortalThemeWatcher(
+      [this](const QVariantMap& delta) { applyAppearanceMap(delta, true); }, this);
+
   auto* watcher = new QDBusServiceWatcher(
       svc, bus,
       QDBusServiceWatcher::WatchForOwnerChange,
       this);
   connect(watcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
-          [this](const QString&, const QString& oldOwner, const QString& newOwner) {
-            if (!newOwner.isEmpty() && newOwner != oldOwner)
+          [this, portal](const QString&, const QString& oldOwner, const QString& newOwner) {
+            if (!newOwner.isEmpty() && newOwner != oldOwner) {
+              portal->setLerpDaemonActive(true);
               hydrateFromDaemonAsync();
+            } else if (newOwner.isEmpty()) {
+              portal->setLerpDaemonActive(false);
+              portal->hydrateAsync();
+            }
           });
 
   if (bus.interface() && bus.interface()->isServiceRegistered(svc)) {
+    portal->setLerpDaemonActive(true);
     hydrateFromDaemonAsync();
+  } else {
+    portal->setLerpDaemonActive(false);
+    portal->hydrateAsync();
   }
 }
 
@@ -537,11 +719,19 @@ QColor resolveColor(ColorRole role) {
 
 QColor sidebarGlassColor() {
   QColor c = resolveColor(ColorRole::SidebarBg);
-  c.setAlpha(Theme::instance().isDark()
+  const Theme& t = Theme::instance();
+  if (!t.glassEnabled() || t.reduceTransparency() || !BackdropBlur::protocolAvailable()) {
+    // Solid tonal sidebar when compositor blur is unavailable (e.g. GNOME/KDE/Sway)
+    // or when transparency is disabled.
+    c.setAlpha(255);
+    return c;
+  }
+  c.setAlpha(t.isDark()
                  ? Tokens::Opacity::SidebarGlassAlphaDark
                  : Tokens::Opacity::SidebarGlassAlphaLight);
   return c;
 }
 
-
 } // namespace lerp::kit
+
+#include "Theme.moc"
