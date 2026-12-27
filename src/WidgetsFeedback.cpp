@@ -337,7 +337,7 @@ StatusPage::StatusPage(QQuickItem* parent)
   m_primaryBtn->setVariant(ButtonVariant::Primary);
   m_primaryBtn->setFontSize(Tokens::Type::BodySm);
   m_primaryBtn->setControlHeight(Tokens::ControlSize::Lg);
-  m_primaryBtn->setRadius(Tokens::Radius::Pill);
+  m_primaryBtn->setRadius(Tokens::Radius::Lg);
   m_primaryBtn->setVisibleInLayout(false);
   m_actionsRow->addChild(m_primaryBtn, 0.0);
 
@@ -345,7 +345,7 @@ StatusPage::StatusPage(QQuickItem* parent)
   m_secondaryBtn->setVariant(ButtonVariant::Subtle);
   m_secondaryBtn->setFontSize(Tokens::Type::BodySm);
   m_secondaryBtn->setControlHeight(Tokens::ControlSize::Lg);
-  m_secondaryBtn->setRadius(Tokens::Radius::Pill);
+  m_secondaryBtn->setRadius(Tokens::Radius::Lg);
   m_secondaryBtn->setVisibleInLayout(false);
   m_actionsRow->addChild(m_secondaryBtn, 0.0);
   addChild(m_actionsRow, 0.0);
