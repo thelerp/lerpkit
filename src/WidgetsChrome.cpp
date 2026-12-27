@@ -34,7 +34,7 @@ WindowTitle::WindowTitle(QQuickItem* parent)
   m_titleRow->addChild(m_modDot, 0.0);
 
   m_titleLbl = new Label();
-  m_titleLbl->setFontSize(Tokens::Type::BodySm);
+  m_titleLbl->setFontSize(Tokens::Type::TitleSm);
   m_titleLbl->setFontWeight(QFont::DemiBold);
   m_titleLbl->setColorRole(ColorRole::Text);
   m_titleLbl->setElide(TextElide::Right);
