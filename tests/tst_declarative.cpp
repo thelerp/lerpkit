@@ -1083,6 +1083,81 @@ void testErgonomicsFitContentMarginAndMotionTo() {
   assert(overlayPalette(false).fallbackBg.alpha() == 255);
 }
 
+void testPopoverKitAndKeepAlive() {
+  QQuickWindow win;
+  win.resize(400, 600);
+
+  // 1) ui::KeepAlive keeps stateful QQuickItem alive across repeated visibility toggles
+  State<bool> visibleFlag(true);
+  auto* stateful = new FlexItem(FlexDirection::Column);
+  stateful->setFixedHeight(40.0);
+  QPointer<FlexItem> safeStateful(stateful);
+  FlexItem* keepBox = nullptr;
+  ui::KeepAlive(visibleFlag, ui::Child(stateful)).ref(keepBox).mount(win.contentItem());
+  assert(keepBox && safeStateful);
+  assert(keepBox->isVisible());
+
+  visibleFlag.set(false);
+  QCoreApplication::processEvents();
+  assert(safeStateful && !keepBox->isVisible());
+
+  visibleFlag.set(true);
+  QCoreApplication::processEvents();
+  assert(safeStateful && keepBox->isVisible());
+
+  // 2) ui::Show guards against returning an item queued for deferred disposal
+  State<bool> showCond(true);
+  auto* reused = new FlexItem(FlexDirection::Row);
+  FlexItem* showHost = nullptr;
+  ui::Show(showCond, [reused]() { return ui::Child(reused); }).ref(showHost).mount(win.contentItem());
+  assert(showHost && showHost->isVisible());
+  showCond.set(false); // queues `reused` for deleteLater()
+  showCond.set(true);  // immediate flip before event loop: guard must reject `reused` safely
+  assert(!showHost->isVisible());
+  QCoreApplication::processEvents();
+
+  // 3) Popover Glass primitives: SegmentedBar equal segments, Hairline, GlassWell, PopoverRow
+  State<QString> activeTab(QStringLiteral("status"));
+  State<int> filterIdx(0);
+  State<bool> toggleVal(false);
+  FlexItem* segTrack = nullptr;
+  auto* panel = ui::VStack()
+                    .width(360.0)
+                    .children(
+                        ui::SegmentedBar({
+                            {QStringLiteral("status"), QStringLiteral("Status")},
+                            {QStringLiteral("servers"), QStringLiteral("Servers")},
+                            {QStringLiteral("settings"), QStringLiteral("Settings")},
+                        })
+                            .bindId(activeTab)
+                            .ref(segTrack),
+                        ui::Hairline(),
+                        ui::GlassWell().height(80.0),
+                        ui::PopoverSectionHeader(QStringLiteral("Protection")),
+                        ui::SegmentedBar({
+                            {QStringLiteral("all"), QStringLiteral("All")},
+                            {QStringLiteral("fast"), QStringLiteral("Fast")},
+                        })
+                            .compact()
+                            .bindIndex(filterIdx),
+                        ui::PopoverRow(QStringLiteral("IPv6"), QStringLiteral("Route IPv6"),
+                                       ui::Toggle().bindChecked(toggleVal)))
+                    .mount(win.contentItem());
+  panel->setSize(QSizeF(360.0, 320.0));
+  panel->relayout(true);
+  assert(segTrack && segTrack->width() >= 359.0);
+  std::vector<FlexItem*> segKids;
+  for (QQuickItem* k : segTrack->childItems()) {
+    if (auto* f = qobject_cast<FlexItem*>(k)) segKids.push_back(f);
+  }
+  assert(segKids.size() == 3);
+  assert(std::abs(segKids[0]->width() - segKids[1]->width()) <= 1.0);
+  assert(std::abs(segKids[1]->width() - segKids[2]->width()) <= 1.0);
+  assert(segKids[0]->width() > 110.0);
+  activeTab.set(QStringLiteral("servers"));
+  filterIdx.set(1);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1097,6 +1172,7 @@ int main(int argc, char** argv) {
   testReactiveGraphAndDeclarativeFull();
   testPass2HardeningAndFullWidgets();
   testErgonomicsFitContentMarginAndMotionTo();
+  testPopoverKitAndKeepAlive();
   std::cout << "tst_declarative: all assertions passed\n";
   return 0;
 }

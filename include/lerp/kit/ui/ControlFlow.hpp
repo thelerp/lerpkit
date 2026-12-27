@@ -3,6 +3,10 @@
 #include "lerp/kit/ui/Containers.hpp"
 #include "lerp/kit/ui/Core.hpp"
 
+#include <QDebug>
+
+#include <vector>
+
 namespace lerp::kit::ui {
 
 // Declarative structural control flow (When, Show, ForEach)
@@ -22,6 +26,7 @@ public:
     struct ShowState {
       std::optional<bool> activeBranch;
       QPointer<QQuickItem> currentChild;
+      std::vector<QPointer<QQuickItem>> pendingDisposed;
       bool updating = false;
       std::optional<bool> pendingCond;
     };
@@ -52,9 +57,12 @@ public:
         if (!state->activeBranch.has_value() || *state->activeBranch != current) {
           state->activeBranch = current;
           if (QQuickItem* prev = state->currentChild.data()) {
+            state->pendingDisposed.emplace_back(prev);
             detail::removeAndDisposeFromFlex(host, prev);
           }
           state->currentChild = nullptr;
+
+          std::erase_if(state->pendingDisposed, [](const QPointer<QQuickItem>& p) { return p.isNull(); });
 
           host = safeHost.data();
           if (!host || !safeScope) return;
@@ -68,9 +76,18 @@ public:
           }
 
           if (next.valid()) {
-            detail::addChildToFlex(host, next);
-            state->currentChild = next.item;
-            host->setVisibleInLayout(true);
+            const bool isPendingDelete = std::any_of(
+                state->pendingDisposed.cbegin(), state->pendingDisposed.cend(),
+                [raw = next.item](const QPointer<QQuickItem>& p) { return p.data() == raw; });
+            if (isPendingDelete) {
+              qCritical() << "[lerpkit] ui::Show factory returned an item queued for disposal;"
+                             " construct a fresh item inside the lambda or use ui::KeepAlive() instead.";
+              host->setVisibleInLayout(false);
+            } else {
+              detail::addChildToFlex(host, next);
+              state->currentChild = next.item;
+              host->setVisibleInLayout(true);
+            }
           } else {
             host->setVisibleInLayout(false);
           }
@@ -84,6 +101,16 @@ public:
     });
   }
 };
+
+// Reactive show/hide wrapper that keeps stateful children (e.g. custom QQuickPaintedItem charts
+// or maps) alive across visibility toggles without destroying or recreating them.
+template <SignalOf<bool> S>
+[[nodiscard]] inline VStack KeepAlive(const S& condSignal, Child child) {
+  return VStack()
+      .spacing(0.0)
+      .visible(condSignal)
+      .children(std::move(child));
+}
 
 template <SignalOf<bool> S, typename ThenFn>
   requires std::invocable<ThenFn>
