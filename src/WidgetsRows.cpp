@@ -427,7 +427,7 @@ SliderRow::SliderRow(QQuickItem* parent)
   m_valLbl->setFontWeight(QFont::Medium);
   m_valLbl->setColorRole(ColorRole::TextMuted);
   m_valLbl->setTextAlign(TextAlign::End);
-  m_valLbl->setFixedWidth(40.0);
+  m_valLbl->setFixedWidth(56.0);
   box->addChild(m_valLbl, 0.0);
 
   addSuffix(box);
