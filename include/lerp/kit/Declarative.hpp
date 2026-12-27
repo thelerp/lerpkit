@@ -5,3 +5,4 @@
 #include "lerp/kit/ui/Containers.hpp"
 #include "lerp/kit/ui/Controls.hpp"
 #include "lerp/kit/ui/ControlFlow.hpp"
+#include "lerp/kit/ui/Popover.hpp"
