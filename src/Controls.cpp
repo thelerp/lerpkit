@@ -745,6 +745,16 @@ ComboBox::ComboBox(QQuickItem* parent)
 
   setImplicitWidth(160.0);
   setImplicitHeight(34.0);
+  connect(lbl, &QQuickItem::implicitWidthChanged, this, [this]() {
+    QMetaObject::invokeMethod(this, [safe = QPointer<ComboBox>(this)]() {
+      if (safe) safe->layoutParts();
+    }, Qt::QueuedConnection);
+  });
+  connect(this, &QQuickItem::windowChanged, this, [this](QQuickWindow*) {
+    QMetaObject::invokeMethod(this, [safe = QPointer<ComboBox>(this)]() {
+      if (safe) safe->layoutParts();
+    }, Qt::QueuedConnection);
+  });
   connect(&Theme::instance(), &Theme::changed, this, &ComboBox::syncVisuals);
   syncVisuals();
   layoutParts();
@@ -754,10 +764,11 @@ void ComboBox::setOptions(const std::vector<QString>& options) {
   m_options = options;
   m_selected = std::clamp(m_selected, 0, std::max(0, static_cast<int>(m_options.size()) - 1));
   if (m_fixedWidth <= 0.0) {
-    QFontMetricsF fm(asText(m_label)->font());
+    const qreal dpr = detail::effectiveTextDpr(this);
+    const QFontMetricsF fm(detail::makePhysicalFont(asText(m_label)->font(), dpr));
     qreal maxW = 0.0;
     for (const QString& opt : m_options) {
-      maxW = std::max(maxW, fm.horizontalAdvance(opt));
+      maxW = std::max(maxW, std::ceil(fm.horizontalAdvance(opt) / dpr));
     }
     const qreal targetW = std::clamp<qreal>(maxW + 44.0, 104.0, 260.0);
     setImplicitWidth(targetW);
@@ -890,15 +901,18 @@ void ComboBox::layoutParts() {
   constexpr qreal gap = Tokens::Space::Xs;
   constexpr qreal padR = Tokens::Space::Sm;
   if (m_flat) {
-    const QFontMetricsF fm(asText(m_label)->font());
+    auto* lbl = asText(m_label);
+    const qreal dpr = detail::effectiveTextDpr(this);
+    const QFontMetricsF fm(detail::makePhysicalFont(lbl->font(), dpr));
+    const qreal measuredW = std::ceil(fm.horizontalAdvance(currentText()) / dpr) + 2.0;
     const qreal maxTextW = std::max<qreal>(0.0, w - (padL + gap + kComboChevronSize + padR));
-    const qreal textW = std::min(maxTextW, std::ceil(fm.horizontalAdvance(currentText())));
+    const qreal textW = std::min(maxTextW, measuredW);
     const qreal pillW = std::min(w, textW + padL + gap + kComboChevronSize + padR);
     const qreal pillX = std::max<qreal>(0.0, w - pillW);
     m_bgRect->setPosition(QPointF(pillX, 0.0));
     m_bgRect->setSize(QSizeF(pillW, h));
-    m_label->setPosition(QPointF(pillX + padL, 0.0));
-    m_label->setSize(QSizeF(textW, h));
+    lbl->setPosition(QPointF(pillX + padL, 0.0));
+    lbl->setSize(QSizeF(textW, h));
     m_chevron->setPosition(QPointF(pillX + pillW - padR - kComboChevronSize, (h - kComboChevronSize) * 0.5));
     m_mouseArea->setPosition(QPointF(pillX, 0.0));
     m_mouseArea->setSize(QSizeF(pillW, h));
