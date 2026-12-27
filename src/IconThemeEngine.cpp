@@ -48,8 +48,8 @@ std::vector<const char*> symbolicCandidatesFor(IconId id) {
   case IconId::Camera:         return {"camera-photo-symbolic", "camera-web-symbolic"};
   case IconId::Check:          return {"object-select-symbolic", "emblem-ok-symbolic", "checkmark-symbolic"};
   case IconId::ChevD:          return {"pan-down-symbolic", "go-down-symbolic"};
-  case IconId::ChevL:          return {"pan-start-symbolic", "go-previous-symbolic"};
-  case IconId::ChevR:          return {"pan-end-symbolic", "go-next-symbolic"};
+  case IconId::ChevL:          return {"go-previous-symbolic", "pan-start-symbolic"};
+  case IconId::ChevR:          return {"go-next-symbolic", "pan-end-symbolic"};
   case IconId::ChevUD:         return {"pan-down-symbolic", "go-down-symbolic"};
   case IconId::CircleCheck:    return {"emblem-ok-symbolic", "checkbox-checked-symbolic", "object-select-symbolic"};
   case IconId::Clock:          return {"preferences-system-time-symbolic", "document-open-recent-symbolic", "alarm-symbolic"};
