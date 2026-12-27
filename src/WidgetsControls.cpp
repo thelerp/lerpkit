@@ -123,8 +123,7 @@ SearchField::SearchField(QQuickItem* parent)
   m_field = new TextField();
   m_field->setLeadingIcon(IconId::Search);
   m_field->setPlaceholder(QStringLiteral("Search…"));
-  m_field->setRadius(Tokens::Radius::Pill);
-  m_field->setCornerCurve(CornerCurve::Circular);
+  m_field->setRadius(Tokens::Radius::Lg);
   m_field->setControlHeight(Tokens::ControlSize::Md);
   addChild(m_field, 1.0);
 
@@ -135,12 +134,12 @@ SearchField::SearchField(QQuickItem* parent)
   addChild(m_countLbl, 0.0);
 
   m_prevBtn = makeIconButton(IconId::ArrowUp, [this]() { if (m_onPrev) m_onPrev(); },
-                             Tokens::ControlSize::Md, 13.0, ButtonVariant::Subtle, true);
+                             Tokens::ControlSize::Md, 13.0, ButtonVariant::Subtle);
   m_prevBtn->setVisibleInLayout(false);
   addChild(m_prevBtn, 0.0);
 
   m_nextBtn = makeIconButton(IconId::ArrowDown, [this]() { if (m_onNext) m_onNext(); },
-                             Tokens::ControlSize::Md, 13.0, ButtonVariant::Subtle, true);
+                             Tokens::ControlSize::Md, 13.0, ButtonVariant::Subtle);
   m_nextBtn->setVisibleInLayout(false);
   addChild(m_nextBtn, 0.0);
 }
