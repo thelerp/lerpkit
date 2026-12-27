@@ -23,6 +23,7 @@ if(PkgConfig_FOUND)
   pkg_check_modules(THUMB_FFMPEG QUIET IMPORTED_TARGET libavformat libavcodec libswscale libavutil)
   pkg_check_modules(THUMB_POPPLER QUIET IMPORTED_TARGET poppler-qt6)
   pkg_check_modules(WAYLAND_CLIENT QUIET IMPORTED_TARGET wayland-client)
+  pkg_check_modules(FREETYPE2 QUIET freetype2)
 endif()
 
 find_program(QT6_QSB qsb HINTS /usr/lib/qt6/bin /usr/lib64/qt6/bin REQUIRED)
@@ -94,6 +95,17 @@ foreach(_sh IN ITEMS liquid_glass continuous_rect text_atlas)
   list(APPEND SHADER_OUTPUTS "${_v_out}" "${_f_out}")
   list(APPEND LERPKIT_QSB_FILES "${_v_out}" "${_f_out}")
 endforeach()
+
+set(_lcd_f_in  "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders/text_atlas_lcd.frag")
+set(_lcd_f_out "${GEN_SHADER_DIR}/text_atlas_lcd.frag.qsb")
+add_custom_command(
+  OUTPUT "${_lcd_f_out}"
+  COMMAND "${QT6_QSB}" --glsl "330" --hlsl 50 --msl 12 -o "${_lcd_f_out}" "${_lcd_f_in}"
+  DEPENDS "${_lcd_f_in}"
+  COMMENT "qsb: compiling text_atlas_lcd.frag -> text_atlas_lcd.frag.qsb"
+)
+list(APPEND SHADER_OUTPUTS "${_lcd_f_out}")
+list(APPEND LERPKIT_QSB_FILES "${_lcd_f_out}")
 
 # Split public wayland-client blur protocol (liblerpkit) from QtWaylandClientPrivate layer-shell (lerpkit-qt-shim).
 set(BLUR_WAYLAND_SOURCES "")
@@ -262,6 +274,8 @@ add_library(lerpkit-qt-shim SHARED
   "${LERPKIT_RUNTIME_DIR}/LayerShell.cpp"
   "${LERPKIT_RUNTIME_DIR}/SessionLock.hpp"
   "${LERPKIT_RUNTIME_DIR}/SessionLock.cpp"
+  "${LERPKIT_RUNTIME_DIR}/SubpixelGlyph.hpp"
+  "${LERPKIT_RUNTIME_DIR}/SubpixelGlyph.cpp"
 )
 set_target_properties(lerpkit-qt-shim PROPERTIES
   AUTOMOC ON
@@ -284,6 +298,10 @@ if(TARGET Qt6::WaylandClient AND TARGET Qt6::WaylandClientPrivate)
 endif()
 if(TARGET PkgConfig::WAYLAND_CLIENT)
   target_link_libraries(lerpkit-qt-shim PRIVATE PkgConfig::WAYLAND_CLIENT)
+endif()
+if(FREETYPE2_FOUND)
+  target_include_directories(lerpkit-qt-shim PRIVATE ${FREETYPE2_INCLUDE_DIRS})
+  target_compile_definitions(lerpkit-qt-shim PRIVATE LERPKIT_HAS_FREETYPE_ENGINE=1)
 endif()
 if(LERP_HAS_LAYER_SHELL_SUPPORT)
   target_compile_definitions(lerpkit-qt-shim PRIVATE LERP_HAS_LAYER_SHELL=1)
@@ -509,6 +527,16 @@ if(LERPKIT_BUILD_TESTS)
   lerp_apply_hardening(tst_declarative)
   target_compile_options(tst_declarative PRIVATE -UNDEBUG)
   add_test(NAME declarative COMMAND tst_declarative)
+
+  add_executable(tst_primitives tests/tst_primitives.cpp)
+  target_include_directories(tst_primitives PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${LERPKIT_RUNTIME_DIR}"
+  )
+  target_link_libraries(tst_primitives PRIVATE Lerp::Kit lerpkit-qt-shim)
+  lerp_apply_hardening(tst_primitives)
+  target_compile_options(tst_primitives PRIVATE -UNDEBUG)
+  add_test(NAME primitives COMMAND tst_primitives)
 endif()
 
 # 5. Install SDK Library, Qt Private Shim, Headers, CMake Package Config & Runtime Binaries
