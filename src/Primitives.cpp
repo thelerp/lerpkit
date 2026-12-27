@@ -104,6 +104,19 @@ QImage renderCachedLucideIcon(IconId id, int physPx, qreal strokeW, const QColor
   return img;
 }
 
+bool applyLabelImplicitSize(Label* label, const detail::TextItem* ti, qreal fixedWidth) {
+  if (!label || !ti) return false;
+  const qreal newH = std::max<qreal>(ti->implicitHeight(), ti->font().pixelSize() + 4);
+  const qreal newW = fixedWidth > 0.0 ? fixedWidth : (ti->implicitWidth() + 4);
+  const bool sizeChanged = (!qFuzzyCompare(label->implicitHeight(), newH) ||
+                            (fixedWidth <= 0.0 && !qFuzzyCompare(label->implicitWidth(), newW)));
+  if (sizeChanged) {
+    label->setImplicitHeight(newH);
+    label->setImplicitWidth(newW);
+  }
+  return sizeChanged;
+}
+
 } // namespace
 
 // Icon (QSGImageNode + TextureCanUseAtlas + HiDPI DPR)
@@ -242,6 +255,16 @@ Label::Label(QQuickItem* parent)
   syncTheme();
   syncImplicitFromText();
   connect(&Theme::instance(), &Theme::changed, this, &Label::syncTheme);
+
+  // Sync Label implicit size if TextItem re-layouts due to DPR / screen change without
+  // re-entering TextItem width mutations or running layout work on the render thread.
+  auto syncImplicitOnExternalChange = [this]() {
+    if (applyLabelImplicitSize(this, asText(m_textItem), m_fixedWidth)) {
+      if (auto* p = qobject_cast<FlexItem*>(parentItem())) p->markLayoutDirty();
+    }
+  };
+  connect(t, &QQuickItem::implicitWidthChanged, this, syncImplicitOnExternalChange, Qt::QueuedConnection);
+  connect(t, &QQuickItem::implicitHeightChanged, this, syncImplicitOnExternalChange, Qt::QueuedConnection);
 }
 
 void Label::setText(const QString& text) {
@@ -381,16 +404,11 @@ void Label::syncImplicitFromText() {
     }
   } else {
     // Unconstrained single-line label: clear any previous layout width before
-    // querying QQuickText::implicitWidth(), otherwise ElideRight caps
+    // querying TextItem::implicitWidth(), otherwise ElideRight caps
     // implicitWidth at the prior (narrower) width and the label can never grow.
     t->resetWidth();
   }
-  const qreal newH = std::max<qreal>(t->implicitHeight(), t->font().pixelSize() + 4);
-  const qreal newW = m_fixedWidth > 0.0 ? m_fixedWidth : (t->implicitWidth() + 4);
-  const bool sizeChanged = (!qFuzzyCompare(implicitHeight(), newH) ||
-                            (m_fixedWidth <= 0.0 && !qFuzzyCompare(implicitWidth(), newW)));
-  setImplicitHeight(newH);
-  setImplicitWidth(newW);
+  const bool sizeChanged = applyLabelImplicitSize(this, t, m_fixedWidth);
   if (width() > 0.0) m_textItem->setWidth(width());
   if (height() > 0.0) m_textItem->setHeight(height());
   if (sizeChanged) {

@@ -14,6 +14,9 @@ class QTextLine;
 
 namespace lerp::kit::detail {
 
+[[nodiscard]] qreal effectiveTextDpr(const QQuickItem* item) noexcept;
+[[nodiscard]] QFont makePhysicalFont(const QFont& logicalFont, qreal dpr);
+
 // GPU glyph-atlas text item shaped via QTextLayout + QRawFont.
 // Batches all TextItems in a window into a shared atlas draw call.
 class TextItem final : public QQuickItem {
@@ -59,9 +62,9 @@ private:
   };
 
   void populateSegments(const QTextLine& line, ShapedLine& sl) const;
-  bool shapeSingleLine(const QString& text, qreal tabStop, qreal y,
+  bool shapeSingleLine(const QString& text, const QFont& physFont, qreal tabStopPhys, qreal yPhys,
                        bool applyHighlight, ShapedLine& out) const;
-  void rebuildLayout();
+  void rebuildLayout(bool onGuiThread = true);
 
   QString m_text;
   QFont m_font;
@@ -77,7 +80,8 @@ private:
   QColor m_hlColor;
 
   std::vector<ShapedLine> m_lines;
-  qreal m_contentH = 0.0;
+  qreal m_contentHPhys = 0.0;
+  qreal m_layoutDpr = 1.0;
   qreal m_lastDpr = 1.0;
   qreal m_lastSceneFracX = 0.0;
   qreal m_lastSceneFracY = 0.0;

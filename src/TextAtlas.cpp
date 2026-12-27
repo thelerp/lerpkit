@@ -1,11 +1,14 @@
 #include "TextAtlas.hpp"
 #include "PrivateHelpers.hpp"
+#include "SubpixelGlyph.hpp"
 
 #include <QFontMetricsF>
+#include <QGuiApplication>
 #include <QImage>
 #include <QPointer>
 #include <QQuickWindow>
 #include <QRawFont>
+#include <QScreen>
 #include <QSGGeometry>
 #include <QSGGeometryNode>
 #include <QSGMaterial>
@@ -36,6 +39,9 @@ struct GlyphKey {
   int weight = 400;
   int italic = 0;
   int opsz10 = -1;
+  int subBin = 0;              // 0..3 quarter-pixel horizontal bin (0 for color glyphs)
+  int lcd = 0;                 // 1 = RGB LCD subpixel mask (Format_A32), 0 = grayscale/color
+  std::uint32_t colorRgba = 0; // fgColor.rgba() for color glyphs, 0 for monochrome
   quint32 glyphId = 0;
 
   bool operator==(const GlyphKey&) const = default;
@@ -52,6 +58,9 @@ struct GlyphKeyHash {
     mix(static_cast<std::size_t>(static_cast<std::uint32_t>(k.weight)));
     mix(static_cast<std::size_t>(static_cast<std::uint32_t>(k.italic)));
     mix(static_cast<std::size_t>(static_cast<std::uint32_t>(k.opsz10)));
+    mix(static_cast<std::size_t>(static_cast<std::uint32_t>(k.subBin)));
+    mix(static_cast<std::size_t>(static_cast<std::uint32_t>(k.lcd)));
+    mix(static_cast<std::size_t>(k.colorRgba));
     mix(static_cast<std::size_t>(k.glyphId));
     return h;
   }
@@ -64,8 +73,21 @@ struct AtlasGlyph {
   int width = 0;         // physical pixels
   int height = 0;        // physical pixels
   bool isColor = false;
+  bool isLcd = false;
   bool valid = false;
 };
+
+[[nodiscard]] bool envAllowsLcd() noexcept {
+  static const bool s_allow = (qgetenv("LERPKIT_LCD_TEXT") != QByteArrayLiteral("0"));
+  return s_allow;
+}
+
+[[nodiscard]] bool hasLayeredAncestor(const QQuickItem* item) {
+  for (const QQuickItem* cur = item; cur != nullptr; cur = cur->parentItem()) {
+    if (cur->isTextureProvider()) return true;
+  }
+  return false;
+}
 
 int extractOpsz10(const QFont& f) {
   constexpr QFont::Tag kOpsz("opsz");
@@ -97,12 +119,16 @@ class GlyphAtlasCache {
 public:
   explicit GlyphAtlasCache(QQuickWindow* win)
       : m_window(win)
-      , m_atlasSize(kInitialAtlasSize)
-      , m_image(kInitialAtlasSize, kInitialAtlasSize, QImage::Format_RGBA8888_Premultiplied) {
-    m_image.fill(Qt::transparent);
+      , m_atlasSize(kInitialAtlasSize) {
     m_shelfX = 4;
     m_shelfY = 1;
     m_shelfH = 4;
+  }
+
+  ~GlyphAtlasCache() {
+    m_pendingUploads.clear();
+    m_retired.clear();
+    m_texture.reset();
   }
 
   std::uint64_t generation() const noexcept { return m_generation; }
@@ -121,8 +147,13 @@ public:
     m_clients.emplace_back(item);
   }
 
-  const AtlasGlyph& resolve(const QRawFont& rf, quint32 glyphId, qreal dpr, int opsz10) {
-    const qreal physSize = std::max<qreal>(1.0, rf.pixelSize() * dpr);
+  const AtlasGlyph& resolve(const QRawFont& rf, quint32 glyphId, int subBin, int opsz10,
+                            const QColor& fgColor, bool allowLcd) {
+    const qreal physSize = std::max<qreal>(1.0, rf.pixelSize());
+    const bool isColor = runtime::isColorGlyph(rf);
+    const int bin = isColor ? 0 : std::clamp(subBin, 0, 3);
+    const bool reqLcd = (!isColor && allowLcd);
+    const std::uint32_t colorKey = isColor ? static_cast<std::uint32_t>(fgColor.rgba()) : 0u;
     GlyphKey key{
         rf.familyName().toStdString(),
         rf.styleName().toStdString(),
@@ -130,6 +161,9 @@ public:
         rf.weight(),
         rf.style() != QFont::StyleNormal ? 1 : 0,
         opsz10,
+        bin,
+        reqLcd ? 1 : 0,
+        colorKey,
         glyphId,
     };
 
@@ -137,21 +171,20 @@ public:
       return it->second;
     }
 
-    QRawFont scaled = rf;
-    scaled.setPixelSize(physSize);
-    const QRectF sbr = scaled.boundingRect(glyphId);
-    QImage bmp = scaled.alphaMapForGlyph(glyphId, QRawFont::PixelAntialiasing);
+    runtime::SubpixelGlyphBitmap rast = runtime::rasterizeSubpixelGlyph(
+        rf, glyphId, static_cast<qreal>(bin) * 0.25, fgColor, reqLcd);
 
     AtlasGlyph entry{};
-    if (bmp.isNull() || bmp.width() <= 0 || bmp.height() <= 0) {
+    if (!rast.valid) {
       return m_glyphs.emplace(std::move(key), entry).first->second;
     }
+    const QImage& bmp = rast.image;
 
     const int gw = bmp.width();
     const int gh = bmp.height();
     const int pad = 1;
 
-    if (gw + pad * 2 > kMaxAtlasSize || gh + pad * 2 > kMaxAtlasSize) {
+    if (gw + 4 + pad > kMaxAtlasSize || gh + pad * 2 > kMaxAtlasSize) {
       return m_glyphs.emplace(std::move(key), entry).first->second;
     }
 
@@ -161,14 +194,14 @@ public:
       m_shelfY += m_shelfH + pad;
       m_shelfH = 0;
     }
-    if (m_shelfY + gh + pad > m_atlasSize) {
+    if (m_shelfY + gh + pad > m_atlasSize || m_shelfX + gw + pad > m_atlasSize) {
       if (m_atlasSize < kMaxAtlasSize) {
         // Grow atlas 1024 -> 2048 on demand (4x capacity for font pickers / large CJK sets).
         m_atlasSize = kMaxAtlasSize;
       }
       m_glyphs.clear();
-      m_image = QImage(m_atlasSize, m_atlasSize, QImage::Format_RGBA8888_Premultiplied);
-      m_image.fill(Qt::transparent);
+      m_pendingUploads.clear();
+      m_needsRecreate = true;
       m_shelfX = 4;
       m_shelfY = 1;
       m_shelfH = 4;
@@ -181,15 +214,35 @@ public:
     m_shelfX += gw + pad;
     m_shelfH = std::max(m_shelfH, gh);
 
-    const bool isAlphaOnly = (bmp.format() == QImage::Format_Alpha8 ||
-                              bmp.format() == QImage::Format_Grayscale8);
-    if (isAlphaOnly) {
-      const QImage a8 = (bmp.format() == QImage::Format_Alpha8)
-                            ? bmp
-                            : bmp.convertToFormat(QImage::Format_Alpha8);
+    QImage glyphRgba;
+    const QImage::Format fmt = bmp.format();
+    entry.isColor = rast.isColor;
+    entry.isLcd = rast.isLcd;
+    if (rast.isColor) {
+      glyphRgba = (fmt == QImage::Format_RGBA8888_Premultiplied)
+                      ? std::move(rast.image)
+                      : bmp.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+    } else if (rast.isLcd) {
+      // SubpixelGlyph guarantees RGB32/ARGB32/ARGB32_Premultiplied whenever isLcd is true.
+      glyphRgba = QImage(gw, gh, QImage::Format_RGBA8888_Premultiplied);
       for (int y = 0; y < gh; ++y) {
-        const uchar* src = a8.constScanLine(y);
-        uchar* dst = m_image.scanLine(dstY + y) + dstX * 4;
+        const auto* src = reinterpret_cast<const QRgb*>(bmp.constScanLine(y));
+        uchar* dst = glyphRgba.scanLine(y);
+        for (int x = 0; x < gw; ++x) {
+          const uchar r = static_cast<uchar>(qRed(src[x]));
+          const uchar g = static_cast<uchar>(qGreen(src[x]));
+          const uchar b = static_cast<uchar>(qBlue(src[x]));
+          dst[x * 4 + 0] = r;
+          dst[x * 4 + 1] = g;
+          dst[x * 4 + 2] = b;
+          dst[x * 4 + 3] = std::max({r, g, b});
+        }
+      }
+    } else if (fmt == QImage::Format_Alpha8 || fmt == QImage::Format_Grayscale8) {
+      glyphRgba = QImage(gw, gh, QImage::Format_RGBA8888_Premultiplied);
+      for (int y = 0; y < gh; ++y) {
+        const uchar* src = bmp.constScanLine(y);
+        uchar* dst = glyphRgba.scanLine(y);
         for (int x = 0; x < gw; ++x) {
           const uchar a = src[x];
           dst[x * 4 + 0] = a;
@@ -198,64 +251,111 @@ public:
           dst[x * 4 + 3] = a;
         }
       }
-      entry.isColor = false;
-    } else if (bmp.format() == QImage::Format_Indexed8) {
+    } else if (fmt == QImage::Format_Indexed8) {
+      glyphRgba = QImage(gw, gh, QImage::Format_RGBA8888_Premultiplied);
       const auto table = bmp.colorTable();
       for (int y = 0; y < gh; ++y) {
         const uchar* src = bmp.constScanLine(y);
-        uchar* dst = m_image.scanLine(dstY + y) + dstX * 4;
+        uchar* dst = glyphRgba.scanLine(y);
         for (int x = 0; x < gw; ++x) {
-          const uchar a = table.empty() ? src[x] : static_cast<uchar>(qGray(table[src[x]]));
+          const uchar a = (static_cast<qsizetype>(src[x]) < table.size())
+                              ? static_cast<uchar>(qGray(table[src[x]]))
+                              : src[x];
           dst[x * 4 + 0] = a;
           dst[x * 4 + 1] = a;
           dst[x * 4 + 2] = a;
           dst[x * 4 + 3] = a;
         }
       }
-      entry.isColor = false;
-    } else {
-      const QImage rgba = bmp.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+    } else if (fmt == QImage::Format_Mono || fmt == QImage::Format_MonoLSB) {
+      glyphRgba = QImage(gw, gh, QImage::Format_RGBA8888_Premultiplied);
+      const bool lsb = (fmt == QImage::Format_MonoLSB);
       for (int y = 0; y < gh; ++y) {
-        std::memcpy(m_image.scanLine(dstY + y) + dstX * 4, rgba.constScanLine(y), static_cast<std::size_t>(gw) * 4);
+        const uchar* src = bmp.constScanLine(y);
+        uchar* dst = glyphRgba.scanLine(y);
+        for (int x = 0; x < gw; ++x) {
+          const uchar byte = src[x >> 3];
+          const int shift = lsb ? (x & 7) : (7 - (x & 7));
+          const uchar a = ((byte >> shift) & 1u) ? 255u : 0u;
+          dst[x * 4 + 0] = a;
+          dst[x * 4 + 1] = a;
+          dst[x * 4 + 2] = a;
+          dst[x * 4 + 3] = a;
+        }
       }
-      entry.isColor = true;
+    } else {
+      const QImage argb = bmp.convertToFormat(QImage::Format_ARGB32);
+      const bool useAlpha = bmp.hasAlphaChannel();
+      glyphRgba = QImage(gw, gh, QImage::Format_RGBA8888_Premultiplied);
+      for (int y = 0; y < gh; ++y) {
+        const auto* src = reinterpret_cast<const QRgb*>(argb.constScanLine(y));
+        uchar* dst = glyphRgba.scanLine(y);
+        for (int x = 0; x < gw; ++x) {
+          const uchar a = useAlpha ? static_cast<uchar>(qAlpha(src[x]))
+                                   : static_cast<uchar>(qGray(src[x]));
+          dst[x * 4 + 0] = a;
+          dst[x * 4 + 1] = a;
+          dst[x * 4 + 2] = a;
+          dst[x * 4 + 3] = a;
+        }
+      }
     }
+
+    m_pendingUploads.push_back(runtime::AtlasSubRectUpload{dstX, dstY, std::move(glyphRgba)});
 
     const float invSize = 1.0f / static_cast<float>(m_atlasSize);
     entry.u0 = static_cast<float>(dstX) * invSize;
     entry.v0 = static_cast<float>(dstY) * invSize;
     entry.u1 = static_cast<float>(dstX + gw) * invSize;
     entry.v1 = static_cast<float>(dstY + gh) * invSize;
-    entry.bearingX = static_cast<float>(sbr.x());
-    entry.bearingY = static_cast<float>(sbr.y());
+    entry.bearingX = rast.bearingX;
+    entry.bearingY = rast.bearingY;
     entry.width = gw;
     entry.height = gh;
     entry.valid = true;
 
-    m_dirty = true;
     return m_glyphs.emplace(std::move(key), entry).first->second;
   }
 
-  QSGTexture* ensureUploadedTexture() {
+  QSGTexture* syncGpuTexture(QRhi* rhi, QRhiResourceUpdateBatch* batch) {
     if (!m_window) return m_texture.get();
-    if (!m_texture || m_dirty) {
-      m_dirty = false;
-      std::unique_ptr<QSGTexture> fresh(m_window->createTextureFromImage(
-          m_image, QQuickWindow::TextureHasAlphaChannel));
-      if (fresh) {
-        // 1:1 physical-pixel rasterized glyphs must use Nearest filtering (matching Qt
-        // NativeRendering) so fractional HiDPI (1.25x/1.5x) never bilinear-blurs glyph stems.
-        fresh->setFiltering(QSGTexture::Nearest);
-        fresh->setMipmapFiltering(QSGTexture::None);
-        fresh->setHorizontalWrapMode(QSGTexture::ClampToEdge);
-        fresh->setVerticalWrapMode(QSGTexture::ClampToEdge);
-        if (m_texture) {
-          m_retired.push_back(std::move(m_texture));
-          while (m_retired.size() > 3) {
-            m_retired.erase(m_retired.begin());
-          }
+    auto ensureFallback = [&]() {
+      if (!m_texture) {
+        QImage fallbackImg(1, 1, QImage::Format_RGBA8888_Premultiplied);
+        fallbackImg.fill(Qt::transparent);
+        m_texture.reset(
+            m_window->createTextureFromImage(fallbackImg, QQuickWindow::TextureHasAlphaChannel));
+        if (m_texture && rhi && batch) {
+          m_texture->commitTextureOperations(rhi, batch);
         }
-        m_texture = std::move(fresh);
+      }
+      m_needsRecreate = true;
+    };
+    if (!rhi || !batch) {
+      if (!m_texture) ensureFallback();
+      return m_texture.get();
+    }
+    if (!m_texture || m_needsRecreate) {
+      std::unique_ptr<QSGTexture> fresh(
+          runtime::createRhiAtlasTexture(m_window, rhi, batch, m_atlasSize));
+      if (!fresh) {
+        ensureFallback();
+        return m_texture.get();
+      }
+      if (m_texture) {
+        m_retired.push_back(std::move(m_texture));
+        while (m_retired.size() > 3) {
+          m_retired.erase(m_retired.begin());
+        }
+      }
+      m_texture = std::move(fresh);
+      m_needsRecreate = false;
+    }
+    if (!m_pendingUploads.empty() && m_texture) {
+      if (QRhiTexture* rhiTex = m_texture->rhiTexture()) {
+        runtime::uploadRhiAtlasSubRects(rhiTex, batch, m_pendingUploads.data(),
+                                        m_pendingUploads.size());
+        m_pendingUploads.clear();
       }
     }
     return m_texture.get();
@@ -275,16 +375,16 @@ private:
 
   QPointer<QQuickWindow> m_window;
   int m_atlasSize = kInitialAtlasSize;
-  QImage m_image;
   std::unique_ptr<QSGTexture> m_texture;
   std::vector<std::unique_ptr<QSGTexture>> m_retired;
+  std::vector<runtime::AtlasSubRectUpload> m_pendingUploads;
   std::vector<QPointer<TextItem>> m_clients;
   std::unordered_map<GlyphKey, AtlasGlyph, GlyphKeyHash> m_glyphs;
   int m_shelfX = 0;
   int m_shelfY = 0;
   int m_shelfH = 0;
   std::uint64_t m_generation = 1;
-  bool m_dirty = true;
+  bool m_needsRecreate = true;
 };
 
 GlyphAtlasCache* atlasForWindow(QQuickWindow* win) {
@@ -302,19 +402,28 @@ GlyphAtlasCache* atlasForWindow(QQuickWindow* win) {
     std::lock_guard<std::mutex> lk(s_mu);
     s_caches[win] = cache;
   }
-  auto releaseAtlas = [win]() {
+  auto conns = std::make_shared<std::pair<QMetaObject::Connection, QMetaObject::Connection>>();
+  auto releaseAtlas = [win, cache, conns]() {
+    QQuickWindow* const targetWin = win;
+    GlyphAtlasCache* const targetCache = cache;
+    const auto localConns = conns;
+    QObject::disconnect(localConns->first);
+    QObject::disconnect(localConns->second);
     GlyphAtlasCache* dead = nullptr;
     {
       std::lock_guard<std::mutex> lk(s_mu);
-      if (auto it = s_caches.find(win); it != s_caches.end()) {
+      if (auto it = s_caches.find(targetWin); it != s_caches.end() && it->second == targetCache) {
         dead = it->second;
         s_caches.erase(it);
       }
     }
     delete dead;
   };
-  QObject::connect(win, &QQuickWindow::sceneGraphInvalidated, win, releaseAtlas, Qt::DirectConnection);
-  QObject::connect(win, &QObject::destroyed, win, releaseAtlas);
+  conns->first = QObject::connect(
+      win, &QQuickWindow::sceneGraphInvalidated, win, releaseAtlas,
+      static_cast<Qt::ConnectionType>(Qt::DirectConnection | Qt::SingleShotConnection));
+  conns->second = QObject::connect(
+      win, &QObject::destroyed, win, releaseAtlas, Qt::SingleShotConnection);
   return cache;
 }
 
@@ -340,25 +449,50 @@ const QSGGeometry::AttributeSet& textAtlasAttributes() noexcept {
 
 class TextAtlasMaterial;
 
-class TextAtlasShader final : public QSGMaterialShader {
+class TextAtlasShader : public QSGMaterialShader {
 public:
-  TextAtlasShader() {
+  explicit TextAtlasShader(
+      const QString& fragPath = QStringLiteral(":/lerpkit/shaders/text_atlas.frag.qsb")) {
     setShaderFileName(VertexStage, QStringLiteral(":/lerpkit/shaders/text_atlas.vert.qsb"));
-    setShaderFileName(FragmentStage, QStringLiteral(":/lerpkit/shaders/text_atlas.frag.qsb"));
+    setShaderFileName(FragmentStage, fragPath);
   }
 
-  bool updateUniformData(RenderState& state, QSGMaterial*, QSGMaterial*) override {
+  bool updateUniformData(RenderState& state, QSGMaterial*, QSGMaterial* oldMat) override {
     bool changed = false;
     QByteArray* buf = state.uniformData();
-    if (!buf || buf->size() < 68) return false;
+    if (!buf || buf->size() < 80) return false;
     if (state.isMatrixDirty()) {
       const QMatrix4x4 m = state.combinedMatrix();
       std::memcpy(buf->data(), m.constData(), 64);
       changed = true;
     }
+
+    const QRect vp = state.viewportRect();
+    const float vpSize[2] = {static_cast<float>(vp.width()), static_cast<float>(vp.height())};
+    if (!oldMat || state.isMatrixDirty() || std::memcmp(buf->constData() + 64, vpSize, 8) != 0) {
+      std::memcpy(buf->data() + 64, vpSize, 8);
+      changed = true;
+    }
+
     if (state.isOpacityDirty()) {
       const float opacity = state.opacity();
-      std::memcpy(buf->data() + 64, &opacity, 4);
+      std::memcpy(buf->data() + 72, &opacity, 4);
+      changed = true;
+    }
+
+    const QMatrix4x4 mv = state.modelViewMatrix();
+    const bool pureTranslation2D =
+        std::abs(mv(0, 0) - 1.0f) < 1e-4f &&
+        std::abs(mv(1, 1) - 1.0f) < 1e-4f &&
+        std::abs(mv(0, 1)) < 1e-4f &&
+        std::abs(mv(1, 0)) < 1e-4f &&
+        std::abs(mv(2, 0)) < 1e-4f &&
+        std::abs(mv(2, 1)) < 1e-4f &&
+        std::abs(mv(3, 0)) < 1e-4f &&
+        std::abs(mv(3, 1)) < 1e-4f;
+    const float snap = pureTranslation2D ? 1.0f : 0.0f;
+    if (!oldMat || state.isMatrixDirty() || std::memcmp(buf->constData() + 76, &snap, 4) != 0) {
+      std::memcpy(buf->data() + 76, &snap, 4);
       changed = true;
     }
     return changed;
@@ -368,33 +502,60 @@ public:
                           QSGMaterial* newMat, QSGMaterial*) override;
 };
 
+class TextAtlasLcdShader final : public TextAtlasShader {
+public:
+  TextAtlasLcdShader()
+      : TextAtlasShader(QStringLiteral(":/lerpkit/shaders/text_atlas_lcd.frag.qsb")) {
+    setFlag(QSGMaterialShader::UpdatesGraphicsPipelineState, true);
+  }
+
+  bool updateGraphicsPipelineState(RenderState&, GraphicsPipelineState* ps,
+                                   QSGMaterial*, QSGMaterial*) override {
+    ps->blendEnable = true;
+    ps->srcColor = GraphicsPipelineState::One;
+    ps->dstColor = GraphicsPipelineState::OneMinusSrc1Color;
+    ps->separateBlendFactors = true;
+    ps->srcAlpha = GraphicsPipelineState::One;
+    ps->dstAlpha = GraphicsPipelineState::OneMinusSrc1Alpha;
+    return true;
+  }
+};
+
 class TextAtlasMaterial final : public QSGMaterial {
 public:
-  explicit TextAtlasMaterial(GlyphAtlasCache* atlas)
-      : m_atlas(atlas) {
+  TextAtlasMaterial(GlyphAtlasCache* atlas, bool useDualSource)
+      : m_atlas(atlas)
+      , m_useDualSource(useDualSource) {
     setFlag(Blending, true);
     setFlag(RequiresFullMatrix, false);
   }
 
   QSGMaterialType* type() const override {
-    static QSGMaterialType s_type;
-    return &s_type;
+    static QSGMaterialType s_typeStandard;
+    static QSGMaterialType s_typeLcd;
+    return m_useDualSource ? &s_typeLcd : &s_typeStandard;
   }
 
   QSGMaterialShader* createShader(QSGRendererInterface::RenderMode) const override {
+    if (m_useDualSource) return new TextAtlasLcdShader();
     return new TextAtlasShader();
   }
 
   int compare(const QSGMaterial* other) const override {
     const auto* o = static_cast<const TextAtlasMaterial*>(other);
+    if (m_useDualSource != o->m_useDualSource) {
+      return m_useDualSource ? 1 : -1;
+    }
     if (m_atlas == o->m_atlas) return 0;
     return m_atlas < o->m_atlas ? -1 : 1;
   }
 
   GlyphAtlasCache* atlas() const noexcept { return m_atlas; }
+  bool useDualSource() const noexcept { return m_useDualSource; }
 
 private:
   GlyphAtlasCache* m_atlas = nullptr;
+  bool m_useDualSource = false;
 };
 
 void TextAtlasShader::updateSampledImage(RenderState& state, int binding, QSGTexture** texture,
@@ -402,8 +563,7 @@ void TextAtlasShader::updateSampledImage(RenderState& state, int binding, QSGTex
   if (binding != 1 || !newMat) return;
   auto* mat = static_cast<TextAtlasMaterial*>(newMat);
   if (GlyphAtlasCache* atlas = mat->atlas()) {
-    if (QSGTexture* tex = atlas->ensureUploadedTexture()) {
-      tex->commitTextureOperations(state.rhi(), state.resourceUpdateBatch());
+    if (QSGTexture* tex = atlas->syncGpuTexture(state.rhi(), state.resourceUpdateBatch())) {
       *texture = tex;
     }
   }
@@ -411,8 +571,8 @@ void TextAtlasShader::updateSampledImage(RenderState& state, int binding, QSGTex
 
 class TextAtlasSGNode final : public QSGGeometryNode {
 public:
-  explicit TextAtlasSGNode(GlyphAtlasCache* atlas)
-      : m_mat(atlas) {
+  TextAtlasSGNode(GlyphAtlasCache* atlas, bool useDualSource)
+      : m_mat(atlas, useDualSource) {
     auto* geom = new QSGGeometry(textAtlasAttributes(), 0, 0, QSGGeometry::UnsignedShortType);
     geom->setDrawingMode(QSGGeometry::DrawTriangles);
     setGeometry(geom);
@@ -422,6 +582,7 @@ public:
   }
 
   GlyphAtlasCache* atlas() const noexcept { return m_mat.atlas(); }
+  bool useDualSource() const noexcept { return m_mat.useDualSource(); }
 
   void setQuads(const std::vector<TextAtlasVertex>& verts) {
     // Clamp safely within 16-bit index space (max 16,383 glyphs per single TextItem)
@@ -451,6 +612,33 @@ private:
 };
 
 } // namespace
+
+qreal effectiveTextDpr(const QQuickItem* item) noexcept {
+  if (item && item->window()) {
+    const qreal dpr = std::max(item->window()->effectiveDevicePixelRatio(),
+                               item->window()->devicePixelRatio());
+    if (dpr > 0.0) return std::max<qreal>(1.0, dpr);
+  }
+  if (QScreen* sc = QGuiApplication::primaryScreen()) {
+    const qreal dpr = sc->devicePixelRatio();
+    if (dpr > 0.0) return std::max<qreal>(1.0, dpr);
+  }
+  return 1.0;
+}
+
+QFont makePhysicalFont(const QFont& logicalFont, qreal dpr) {
+  QFont f = logicalFont;
+  if (dpr <= 1.0 + 1e-3) return f;
+  if (f.pixelSize() > 0) {
+    f.setPixelSize(std::max(1, static_cast<int>(std::lround(static_cast<qreal>(f.pixelSize()) * dpr))));
+  } else if (f.pointSizeF() > 0.0) {
+    f.setPointSizeF(f.pointSizeF() * dpr);
+  }
+  if (f.letterSpacingType() == QFont::AbsoluteSpacing && f.letterSpacing() != 0.0) {
+    f.setLetterSpacing(QFont::AbsoluteSpacing, f.letterSpacing() * dpr);
+  }
+  return f;
+}
 
 TextItem::TextItem(QQuickItem* parent)
     : QQuickItem(parent) {
@@ -578,17 +766,17 @@ void TextItem::populateSegments(const QTextLine& line, ShapedLine& sl) const {
   sl.segments.push_back(ColoredRuns{line.glyphRuns(), false});
 }
 
-bool TextItem::shapeSingleLine(const QString& text, qreal tabStop, qreal y,
+bool TextItem::shapeSingleLine(const QString& text, const QFont& physFont, qreal tabStopPhys, qreal yPhys,
                                bool applyHighlight, ShapedLine& out) const {
-  QTextLayout tl(text, m_font);
+  QTextLayout tl(text, physFont);
   QTextOption opt;
   opt.setWrapMode(QTextOption::NoWrap);
-  opt.setTabStopDistance(tabStop);
+  opt.setTabStopDistance(tabStopPhys);
   tl.setTextOption(opt);
   tl.beginLayout();
   QTextLine line = tl.createLine();
   if (line.isValid()) {
-    line.setPosition(QPointF(0.0, y));
+    line.setPosition(QPointF(0.0, yPhys));
   }
   tl.endLayout();
   if (tl.lineCount() <= 0) return false;
@@ -599,27 +787,48 @@ bool TextItem::shapeSingleLine(const QString& text, qreal tabStop, qreal y,
   } else {
     out.segments.push_back(ColoredRuns{finalized.glyphRuns(), false});
   }
-  out.y = y;
+  out.y = yPhys;
   out.width = finalized.naturalTextWidth();
   out.height = finalized.height();
   return true;
 }
 
-void TextItem::rebuildLayout() {
+void TextItem::rebuildLayout(bool onGuiThread) {
   m_layoutDirty = false;
   m_lines.clear();
-  m_contentH = 0.0;
+  m_contentHPhys = 0.0;
 
-  const QFontMetricsF fm(m_font);
+  auto applyImplicit = [this, onGuiThread](qreal iw, qreal ih) {
+    if (onGuiThread) {
+      setImplicitWidth(iw);
+      setImplicitHeight(ih);
+    } else {
+      QMetaObject::invokeMethod(
+          this,
+          [safe = QPointer<TextItem>(this), iw, ih]() {
+            if (safe) {
+              safe->setImplicitWidth(iw);
+              safe->setImplicitHeight(ih);
+            }
+          },
+          Qt::QueuedConnection);
+    }
+  };
+
+  const qreal dpr = effectiveTextDpr(this);
+  m_layoutDpr = dpr;
+  const qreal invDpr = 1.0 / dpr;
+  const QFont physFont = makePhysicalFont(m_font, dpr);
+  const QFontMetricsF fm(physFont);
+
   if (m_text.isEmpty()) {
-    setImplicitWidth(0.0);
-    setImplicitHeight(std::ceil(fm.height()));
+    applyImplicit(0.0, std::ceil(fm.height() * invDpr));
     return;
   }
 
-  const qreal tabStop = std::max<qreal>(16.0, fm.horizontalAdvance(QLatin1Char(' ')) * 4.0);
+  const qreal tabStopPhys = std::max<qreal>(16.0 * dpr, fm.horizontalAdvance(QLatin1Char(' ')) * 4.0);
   const bool hasWidth = widthValid() && width() > 0.0;
-  const qreal availW = hasWidth ? width() : 0.0;
+  const qreal availWPhys = hasWidth ? (width() * dpr) : 0.0;
   const bool hasNewline = m_text.contains(QLatin1Char('\n')) || m_text.contains(QLatin1Char('\r'));
   const bool singleLine = ((m_wrap == QTextOption::NoWrap) && !hasNewline) || (m_maxLines == 1);
 
@@ -629,61 +838,61 @@ void TextItem::rebuildLayout() {
       display.replace(QLatin1Char('\r'), QLatin1Char(' '));
       display.replace(QLatin1Char('\n'), QLatin1Char(' '));
     }
-    const qreal naturalW = fm.horizontalAdvance(display);
-    if (hasWidth && m_elide != Qt::ElideNone && naturalW > availW) {
-      display = fm.elidedText(display, m_elide, availW);
+    const qreal naturalWPhys = fm.horizontalAdvance(display);
+    if (hasWidth && m_elide != Qt::ElideNone && naturalWPhys > availWPhys + 0.5) {
+      display = fm.elidedText(display, m_elide, availWPhys);
     }
 
     ShapedLine sl;
-    if (shapeSingleLine(display, tabStop, 0.0, true, sl)) {
-      m_contentH = sl.height;
+    if (shapeSingleLine(display, physFont, tabStopPhys, 0.0, true, sl)) {
+      m_contentHPhys = sl.height;
       m_lines.push_back(std::move(sl));
     }
 
-    const qreal impW = std::max(naturalW, m_lines.empty() ? 0.0 : m_lines[0].width);
-    setImplicitWidth(std::ceil(impW));
-    setImplicitHeight(std::ceil(m_contentH > 0.0 ? m_contentH : fm.height()));
+    const qreal impWPhys = std::max(naturalWPhys, m_lines.empty() ? 0.0 : m_lines[0].width);
+    applyImplicit(std::ceil(impWPhys * invDpr),
+                  std::ceil((m_contentHPhys > 0.0 ? m_contentHPhys : fm.height()) * invDpr));
     return;
   }
 
   const QString prepared = prepareLayoutString(m_text);
-  const qreal wrapW = (m_wrap != QTextOption::NoWrap && availW > 0.0) ? availW : 1e6;
-  QTextLayout tl(prepared, m_font);
+  const qreal wrapWPhys = (m_wrap != QTextOption::NoWrap && availWPhys > 0.0) ? availWPhys : 1e6;
+  QTextLayout tl(prepared, physFont);
   QTextOption opt;
   opt.setWrapMode(m_wrap != QTextOption::NoWrap ? m_wrap : QTextOption::ManualWrap);
-  opt.setTabStopDistance(tabStop);
+  opt.setTabStopDistance(tabStopPhys);
   tl.setTextOption(opt);
 
-  qreal y = 0.0;
-  qreal maxLineW = 0.0;
+  qreal yPhys = 0.0;
+  qreal maxLineWPhys = 0.0;
   int lineCount = 0;
   int elidedTailStart = -1;
-  qreal elidedTailY = 0.0;
+  qreal elidedTailYPhys = 0.0;
 
   tl.beginLayout();
   while (true) {
     QTextLine line = tl.createLine();
     if (!line.isValid()) break;
-    line.setLineWidth(wrapW);
-    line.setPosition(QPointF(0.0, y));
+    line.setLineWidth(wrapWPhys);
+    line.setPosition(QPointF(0.0, yPhys));
 
     const bool isLastAllowed = (m_maxLines > 0 && lineCount + 1 >= m_maxLines);
     const bool hasMoreText = (line.textStart() + line.textLength() < prepared.size());
 
-    if (isLastAllowed && hasMoreText && m_elide != Qt::ElideNone && availW > 0.0) {
+    if (isLastAllowed && hasMoreText && m_elide != Qt::ElideNone && availWPhys > 0.0) {
       elidedTailStart = line.textStart();
-      elidedTailY = y;
+      elidedTailYPhys = yPhys;
       break;
     }
 
-    y += line.height();
+    yPhys += line.height();
     ++lineCount;
     if (isLastAllowed) break;
   }
   tl.endLayout();
 
   const int finalizedCount = (elidedTailStart >= 0) ? lineCount : std::min(lineCount, tl.lineCount());
-  y = 0.0;
+  yPhys = 0.0;
   for (int li = 0; li < finalizedCount; ++li) {
     const QTextLine line = tl.lineAt(li);
     ShapedLine sl;
@@ -691,26 +900,26 @@ void TextItem::rebuildLayout() {
     sl.y = line.y();
     sl.width = line.naturalTextWidth();
     sl.height = line.height();
-    maxLineW = std::max(maxLineW, sl.width);
-    y = line.y() + line.height();
+    maxLineWPhys = std::max(maxLineWPhys, sl.width);
+    yPhys = line.y() + line.height();
     m_lines.push_back(std::move(sl));
   }
 
   if (elidedTailStart >= 0) {
     QString tail = prepared.mid(elidedTailStart);
     tail.replace(QChar::LineSeparator, QLatin1Char(' '));
-    const QString elidedTail = fm.elidedText(tail, m_elide, availW);
+    const QString elidedTail = fm.elidedText(tail, m_elide, availWPhys);
     ShapedLine sl;
-    if (shapeSingleLine(elidedTail, tabStop, elidedTailY, false, sl)) {
-      maxLineW = std::max(maxLineW, sl.width);
-      y = elidedTailY + sl.height;
+    if (shapeSingleLine(elidedTail, physFont, tabStopPhys, elidedTailYPhys, false, sl)) {
+      maxLineWPhys = std::max(maxLineWPhys, sl.width);
+      yPhys = elidedTailYPhys + sl.height;
       m_lines.push_back(std::move(sl));
     }
   }
 
-  m_contentH = y;
-  setImplicitWidth(std::ceil(maxLineW));
-  setImplicitHeight(std::ceil(m_contentH > 0.0 ? m_contentH : fm.height()));
+  m_contentHPhys = yPhys;
+  applyImplicit(std::ceil(maxLineWPhys * invDpr),
+                std::ceil((m_contentHPhys > 0.0 ? m_contentHPhys : fm.height()) * invDpr));
 }
 
 void TextItem::geometryChange(const QRectF& newGeo, const QRectF& oldGeo) {
@@ -729,10 +938,12 @@ void TextItem::geometryChange(const QRectF& newGeo, const QRectF& oldGeo) {
 void TextItem::itemChange(ItemChange change, const ItemChangeData& value) {
   QQuickItem::itemChange(change, value);
   if (change == ItemDevicePixelRatioHasChanged || change == ItemSceneChange) {
-    const qreal dpr = std::max<qreal>(1.0, itemDpr(this));
-    if (!qFuzzyCompare(m_lastDpr, dpr)) {
+    const qreal dpr = effectiveTextDpr(this);
+    if (!qFuzzyCompare(m_layoutDpr, dpr) || !qFuzzyCompare(m_lastDpr, dpr)) {
       m_lastDpr = dpr;
+      m_layoutDirty = true;
       m_geomDirty = true;
+      rebuildLayout();
       update();
     }
   }
@@ -750,21 +961,32 @@ QSGNode* TextItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*) {
     return nullptr;
   }
 
+  const qreal dpr = effectiveTextDpr(this);
+  const qreal rawDpr = window()->effectiveDevicePixelRatio();
+  const bool useLcd = (rawDpr >= 0.98 && rawDpr <= 1.05) &&
+                      (window()->color().alpha() == 255) &&
+                      !hasLayeredAncestor(this) &&
+                      envAllowsLcd() &&
+                      runtime::rhiSupportsDualSourceBlending(window()->rhi());
+
   auto* node = static_cast<TextAtlasSGNode*>(oldNode);
-  if (!node || node->atlas() != atlas) {
+  if (!node || node->atlas() != atlas || node->useDualSource() != useLcd) {
     delete oldNode;
-    node = new TextAtlasSGNode(atlas);
+    node = new TextAtlasSGNode(atlas, useLcd);
     atlas->registerClient(this);
     m_geomDirty = true;
   }
 
-  const qreal dpr = std::max({1.0, window()->effectiveDevicePixelRatio(), window()->devicePixelRatio()});
   const QPointF sceneOrigin = mapToScene(QPointF(0.0, 0.0));
   const qreal physOriginX = sceneOrigin.x() * dpr;
   const qreal physOriginY = sceneOrigin.y() * dpr;
   const qreal fracX = physOriginX - std::floor(physOriginX);
   const qreal fracY = physOriginY - std::floor(physOriginY);
 
+  if (!qFuzzyCompare(m_layoutDpr, dpr)) {
+    m_layoutDirty = true;
+    m_geomDirty = true;
+  }
   if (!qFuzzyCompare(m_lastDpr, dpr) || m_lastAtlasGen != atlas->generation() ||
       std::abs(fracX - m_lastSceneFracX) > 1e-3 || std::abs(fracY - m_lastSceneFracY) > 1e-3) {
     m_lastDpr = dpr;
@@ -773,18 +995,18 @@ QSGNode* TextItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*) {
     m_geomDirty = true;
   }
 
-  if (m_layoutDirty) rebuildLayout();
+  if (m_layoutDirty) rebuildLayout(false);
   if (!m_geomDirty) return node;
   m_geomDirty = false;
 
-  const qreal boxW = width() > 0.0 ? width() : implicitWidth();
-  const qreal boxH = height() > 0.0 ? height() : implicitHeight();
+  const qreal boxWPhys = (width() > 0.0 ? width() : implicitWidth()) * dpr;
+  const qreal boxHPhys = (height() > 0.0 ? height() : implicitHeight()) * dpr;
 
-  qreal yOffset = 0.0;
+  qreal yOffsetPhys = 0.0;
   if (m_vAlign == Qt::AlignVCenter) {
-    yOffset = (boxH - m_contentH) * 0.5;
+    yOffsetPhys = (boxHPhys - m_contentHPhys) * 0.5;
   } else if (m_vAlign == Qt::AlignBottom) {
-    yOffset = boxH - m_contentH;
+    yOffsetPhys = boxHPhys - m_contentHPhys;
   }
 
   const PremulRgba normal = toPremul(m_color);
@@ -801,33 +1023,49 @@ QSGNode* TextItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*) {
 
     bool atlasReset = false;
     for (const ShapedLine& sl : m_lines) {
-      qreal xOffset = 0.0;
+      qreal xOffsetPhys = 0.0;
       if (m_hAlign == Qt::AlignHCenter) {
-        xOffset = (boxW - sl.width) * 0.5;
+        xOffsetPhys = (boxWPhys - sl.width) * 0.5;
       } else if (m_hAlign == Qt::AlignRight) {
-        xOffset = boxW - sl.width;
+        xOffsetPhys = boxWPhys - sl.width;
       }
+      const qreal lineOriginPhysX = std::round(physOriginX + xOffsetPhys);
 
       for (const ColoredRuns& seg : sl.segments) {
         const PremulRgba& col = seg.highlighted ? hl : normal;
+        const QColor& fgColor = (seg.highlighted && m_hlColor.isValid()) ? m_hlColor : m_color;
 
         for (const QGlyphRun& run : seg.runs) {
           const QRawFont rf = run.rawFont();
+          const bool runIsColor = runtime::isColorGlyph(rf);
           const auto gids = run.glyphIndexes();
           const auto positions = run.positions();
           const qsizetype count = std::min(gids.size(), positions.size());
           for (qsizetype i = 0; i < count; ++i) {
-            const AtlasGlyph& ag = atlas->resolve(rf, gids[i], dpr, opsz10);
+            const qreal fx = lineOriginPhysX + positions[i].x();
+            int ix = 0;
+            int subBin = 0;
+            if (runIsColor) {
+              ix = static_cast<int>(std::lround(fx));
+            } else {
+              ix = static_cast<int>(std::floor(fx));
+              subBin = static_cast<int>(std::floor((fx - static_cast<qreal>(ix)) * 4.0 + 0.5));
+              if (subBin >= 4) {
+                subBin = 0;
+                ++ix;
+              }
+            }
+            const AtlasGlyph& ag = atlas->resolve(rf, gids[i], subBin, opsz10, fgColor, useLcd);
             if (atlas->generation() != genStart) {
               atlasReset = true;
               break;
             }
             if (!ag.valid) continue;
 
-            // Snap in scene physical-pixel space so every glyph lands on exact integer
-            // physical pixels even when ancestors sit at fractional logical coords on 1.5x DPR.
-            const qreal gx = (std::round(physOriginX + (xOffset + positions[i].x()) * dpr + static_cast<qreal>(ag.bearingX)) - physOriginX) * invDpr;
-            const qreal gy = (std::round(physOriginY + (yOffset + positions[i].y()) * dpr + static_cast<qreal>(ag.bearingY)) - physOriginY) * invDpr;
+            // positions[i] are shaped in physical pixels; subpixel bin handles fractional X.
+            // Snap line baseline once and add integer glyph bearing so stems never wobble.
+            const qreal gx = (static_cast<qreal>(ix) + static_cast<qreal>(ag.bearingX) - physOriginX) * invDpr;
+            const qreal gy = (std::round(physOriginY + yOffsetPhys + positions[i].y()) + static_cast<qreal>(ag.bearingY) - physOriginY) * invDpr;
             const qreal gw = static_cast<qreal>(ag.width) * invDpr;
             const qreal gh = static_cast<qreal>(ag.height) * invDpr;
 
@@ -835,7 +1073,7 @@ QSGNode* TextItem::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*) {
             const float y0 = static_cast<float>(gy);
             const float x1 = static_cast<float>(gx + gw);
             const float y1 = static_cast<float>(gy + gh);
-            const float mode = ag.isColor ? 1.0f : 0.0f;
+            const float mode = ag.isLcd ? 2.0f : (ag.isColor ? 1.0f : 0.0f);
 
             verts.push_back(TextAtlasVertex{x0, y0, ag.u0, ag.v0, col.r, col.g, col.b, col.a, mode});
             verts.push_back(TextAtlasVertex{x1, y0, ag.u1, ag.v0, col.r, col.g, col.b, col.a, mode});
