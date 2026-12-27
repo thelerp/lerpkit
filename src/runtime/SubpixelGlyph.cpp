@@ -57,8 +57,10 @@ struct FreetypeLcdScope {
     auto* engine = static_cast<QFontEngineFT*>(fe);
     auto& subpixel = engine->*Accessor::kSubpixel;
     auto& filter = engine->*Accessor::kLcdFilter;
-    if (subpixel == QFontEngine::Subpixel_None ||
-        subpixel == QFontEngine::Subpixel_Unset) {
+    if (subpixel != QFontEngine::Subpixel_RGB &&
+        subpixel != QFontEngine::Subpixel_BGR &&
+        subpixel != QFontEngine::Subpixel_VRGB &&
+        subpixel != QFontEngine::Subpixel_VBGR) {
       ft = engine;
       savedSubpixel = subpixel;
       savedFilter = filter;
