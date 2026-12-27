@@ -37,7 +37,7 @@ BreadcrumbBar::BreadcrumbBar(QQuickItem* parent)
   setSpacing(2.0);
   setPadding(3.0, 6.0);
   setMinHeight(Tokens::ControlSize::Md);
-  setBackground(ColorRole::SurfaceLow, Tokens::Radius::Md);
+  setBackground(ColorRole::Transparent, Tokens::Radius::Md);
 }
 
 void BreadcrumbBar::setCrumbs(const std::vector<Crumb>& crumbs) {
@@ -54,34 +54,41 @@ void BreadcrumbBar::rebuild() {
     if (i > 0) {
       auto* sep = new Icon();
       sep->setIcon(IconId::ChevR);
-      sep->setSize(12.0);
+      sep->setSize(Tokens::Type::Caption);
       sep->setColorRole(ColorRole::TextSubtle);
       addChild(sep, 0.0);
     }
     const auto& c = m_crumbs[i];
     const bool last = (i == n - 1);
     const bool rich = c.onMiddleClick || c.onContextMenu || c.onDrop;
-    if (rich) {
-      auto* seg = new FlexItem(FlexDirection::Row);
-      seg->setAlign(FlexAlign::Center);
-      seg->setSpacing(Tokens::Space::Xs);
-      seg->setPadding(Tokens::Space::None, Tokens::Space::Sm);
-      seg->setFixedHeight(26.0);
-      seg->setBackground(ColorRole::Transparent, Tokens::Radius::Sm);
+    const bool interactive = !last || rich;
+
+    auto* seg = new FlexItem(FlexDirection::Row);
+    seg->setAlign(FlexAlign::Center);
+    seg->setSpacing(Tokens::Space::Xs);
+    seg->setPadding(Tokens::Space::None, Tokens::Space::Sm);
+    seg->setFixedHeight(Tokens::ControlSize::Sm);
+    seg->setBackground(ColorRole::Transparent, Tokens::Radius::Sm);
+    if (interactive) {
       seg->setHoverRole(ColorRole::HoverOverlay);
-      if (c.icon != IconId::None) {
-        auto* ic = new Icon();
-        ic->setIcon(c.icon);
-        ic->setSize(13.0);
-        ic->setColorRole(last ? ColorRole::Text : ColorRole::TextMuted);
-        seg->addChild(ic, 0.0);
-      }
-      auto* lbl = new Label();
-      lbl->setText(c.label);
-      lbl->setFontSize(Tokens::Type::BodySm);
-      lbl->setFontWeight(last ? QFont::DemiBold : QFont::Normal);
-      lbl->setColorRole(last ? ColorRole::Text : ColorRole::TextMuted);
-      seg->addChild(lbl, 0.0);
+    }
+
+    if (c.icon != IconId::None) {
+      auto* ic = new Icon();
+      ic->setIcon(c.icon);
+      ic->setSize(Tokens::Type::BodySm);
+      ic->setColorRole(last ? ColorRole::Text : ColorRole::TextMuted);
+      seg->addChild(ic, 0.0);
+    }
+
+    auto* lbl = new Label();
+    lbl->setText(c.label);
+    lbl->setFontSize(Tokens::Type::BodySm);
+    lbl->setFontWeight(last ? QFont::DemiBold : QFont::Normal);
+    lbl->setColorRole(last ? ColorRole::Text : ColorRole::TextMuted);
+    seg->addChild(lbl, 0.0);
+
+    if (interactive) {
       const QString id = c.id;
       auto onMid = c.onMiddleClick;
       seg->setOnClickEx([this, i, id, onMid = std::move(onMid)](Qt::KeyboardModifiers, Qt::MouseButton btn) {
@@ -93,25 +100,8 @@ void BreadcrumbBar::rebuild() {
       });
       if (c.onContextMenu) seg->setOnContextMenu(c.onContextMenu);
       if (c.onDrop) seg->setOnDrop(c.onDrop, c.canAcceptDrop);
-      addChild(seg, 0.0);
-    } else {
-      auto* b = new Button();
-      b->setText(c.label);
-      if (c.icon != IconId::None) {
-        b->setIcon(c.icon);
-        b->setIconSize(13.0);
-      }
-      b->setFontSize(Tokens::Type::BodySm);
-      b->setFontWeight(last ? QFont::DemiBold : QFont::Normal);
-      b->setVariant(ButtonVariant::Ghost);
-      b->setRadius(Tokens::Radius::Sm);
-      b->setControlHeight(26.0);
-      const QString id = c.id;
-      b->setOnClick([this, i, id]() {
-        if (m_onClicked) m_onClicked(i, id);
-      });
-      addChild(b, 0.0);
     }
+    addChild(seg, 0.0);
   }
 }
 
