@@ -1,7 +1,7 @@
 #include "ContinuousRect.hpp"
 #include "PrivateHelpers.hpp"
 
-#include <QQuickWindow>
+#include <QSGFlatColorMaterial>
 #include <QSGGeometry>
 #include <QSGGeometryNode>
 #include <QSGMaterial>
@@ -17,7 +17,8 @@ namespace lerp::kit::detail {
 
 namespace {
 
-constexpr double kAppleSmoothing = 0.60; // Figma 60% == Apple CALayerCornerCurve.continuous
+constexpr double kContinuousLeadRatio = 1.528665;                   // G2 continuous supercircle lead-in ratio
+constexpr double kContinuousSmoothing = kContinuousLeadRatio - 1.0; // 0.528665 (matches continuous_rect.frag)
 constexpr double kPi = std::numbers::pi;
 constexpr double kHalfPi = kPi * 0.5;
 constexpr double kQuarterPi = kPi * 0.25;
@@ -54,21 +55,21 @@ struct CornerParams {
   bool isContinuous = false;
 };
 
-CornerParams computeCornerParams(double rawR, double edgeA, double edgeB,
-                                 double minHalfDim, CornerCurve curve) noexcept {
+CornerParams computeCornerParams(double clampedR, double edgeA, double edgeB,
+                                 CornerCurve curve) noexcept {
   CornerParams out{};
   const double maxR = std::min(edgeA, edgeB);
-  const double r = std::clamp(rawR, 0.0, maxR);
+  const double r = std::clamp(clampedR, 0.0, maxR);
   out.r = r;
   out.p = r;
   if (r <= 1e-4) return out;
 
-  if (curve == CornerCurve::Circular || rawR >= minHalfDim * 0.995) {
+  if (curve == CornerCurve::Circular || r >= maxR * 0.995) {
     return out;
   }
 
   const double maxSmooth = std::max(0.0, (maxR / r) - 1.0);
-  const double s = std::min(kAppleSmoothing, maxSmooth);
+  const double s = std::min(kContinuousSmoothing, maxSmooth);
   if (s <= 1e-3) {
     return out;
   }
@@ -95,7 +96,7 @@ CornerParams computeCornerParams(double rawR, double edgeA, double edgeB,
   return out;
 }
 
-// Clamp per-corner radii proportionally per CSS/Apple rules so adjacent corners never overlap.
+// Clamp per-corner radii proportionally so adjacent corners never overlap.
 CornerRadii4 resolveClampedRadii(double w, double h, const CornerRadii4& raw) noexcept {
   double tl = std::max(0.0, raw.topLeft);
   double tr = std::max(0.0, raw.topRight);
@@ -185,7 +186,6 @@ std::vector<Pt2> buildContour(double x0, double y0, double w, double h,
   if (w <= 1e-4 || h <= 1e-4) return pts;
 
   const CornerRadii4 r = resolveClampedRadii(w, h, rawRadii);
-  const double minHalf = std::min(w, h) * 0.5;
 
   const auto halfShare = [](double total, double rA, double rB) noexcept {
     if (rA + rB <= 1e-4) return total * 0.5;
@@ -201,10 +201,10 @@ std::vector<Pt2> buildContour(double x0, double y0, double w, double h,
   const double rightShareTR = halfShare(h, r.topRight, r.bottomRight);
   const double rightShareBR = h - rightShareTR;
 
-  const CornerParams cpTL = computeCornerParams(rawRadii.topLeft, leftShareTL, topShareTL, minHalf, curve);
-  const CornerParams cpTR = computeCornerParams(rawRadii.topRight, topShareTR, rightShareTR, minHalf, curve);
-  const CornerParams cpBR = computeCornerParams(rawRadii.bottomRight, rightShareBR, botShareBR, minHalf, curve);
-  const CornerParams cpBL = computeCornerParams(rawRadii.bottomLeft, botShareBL, leftShareBL, minHalf, curve);
+  const CornerParams cpTL = computeCornerParams(r.topLeft, leftShareTL, topShareTL, curve);
+  const CornerParams cpTR = computeCornerParams(r.topRight, topShareTR, rightShareTR, curve);
+  const CornerParams cpBR = computeCornerParams(r.bottomRight, rightShareBR, botShareBR, curve);
+  const CornerParams cpBL = computeCornerParams(r.bottomLeft, botShareBL, leftShareBL, curve);
 
   pts.reserve(96);
   appendCornerPoints(pts, Pt2{x0, y0},         Pt2{0.0, 1.0},  Pt2{1.0, 0.0},  cpTL, dpr);
@@ -274,14 +274,18 @@ public:
 // of any color, radius, size, or border merges into a single GPU draw call.
 class ContinuousRectMaterial final : public QSGMaterial {
 public:
+  static QSGMaterialType* staticType() noexcept {
+    static QSGMaterialType s_type;
+    return &s_type;
+  }
+
   ContinuousRectMaterial() {
     setFlag(Blending, true);
     setFlag(RequiresFullMatrix, false);
   }
 
   QSGMaterialType* type() const override {
-    static QSGMaterialType s_type;
-    return &s_type;
+    return staticType();
   }
 
   QSGMaterialShader* createShader(QSGRendererInterface::RenderMode) const override {
@@ -291,6 +295,44 @@ public:
   int compare(const QSGMaterial*) const override {
     return 0;
   }
+};
+
+// Exact flush-seam fast-path node for sharp borderless rects.
+// Uses QSGFlatColorMaterial (Blending=false for alpha==255 -> Early-Z opaque pass;
+// Blending=true for alpha<255 -> exact quad with zero SDF/discard overhead).
+class FlatRectSGNode final : public QSGGeometryNode {
+public:
+  FlatRectSGNode() {
+    auto* geom = new QSGGeometry(QSGGeometry::defaultAttributes_Point2D(), 4);
+    geom->setDrawingMode(QSGGeometry::DrawTriangleStrip);
+    setGeometry(geom);
+    setFlag(QSGNode::OwnsGeometry, true);
+    setMaterial(&m_mat);
+    setFlag(QSGNode::OwnsMaterial, false);
+  }
+
+  void update(double w, double h, const QColor& fill) {
+    QSGNode::DirtyState dirty;
+    if (!m_initialized || m_lastW != w || m_lastH != h) {
+      QSGGeometry::updateRectGeometry(geometry(), QRectF(0.0, 0.0, w, h));
+      m_lastW = w;
+      m_lastH = h;
+      dirty |= QSGNode::DirtyGeometry;
+    }
+    if (!m_initialized || m_mat.color() != fill) {
+      m_mat.setColor(fill);
+      m_mat.setFlag(QSGMaterial::Blending, fill.alpha() < 255);
+      dirty |= QSGNode::DirtyMaterial;
+    }
+    m_initialized = true;
+    if (dirty) markDirty(dirty);
+  }
+
+private:
+  QSGFlatColorMaterial m_mat;
+  double m_lastW = -1.0;
+  double m_lastH = -1.0;
+  bool m_initialized = false;
 };
 
 class ContinuousRectSGNode final : public QSGGeometryNode {
@@ -312,8 +354,9 @@ public:
                   double borderWidth, double dpr, CornerCurve curve) {
     const float halfW = static_cast<float>(w * 0.5);
     const float halfH = static_cast<float>(h * 0.5);
-    const float aaHalf = static_cast<float>(0.5 / std::max(1.0, dpr));
-    const float pad = static_cast<float>(1.0 / std::max(1.0, dpr));
+    const double safeDpr = std::max(1.0, dpr);
+    const float aaHalf = static_cast<float>(0.5 / safeDpr);
+    const float pad = static_cast<float>(std::max(2.0 / safeDpr, 1.0));
 
     const PremulRgba fillP = toPremul(fill);
     const PremulRgba borderP = toPremul(border);
@@ -469,12 +512,43 @@ QSGNode* ContinuousRect::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
   const double w = width();
   const double h = height();
   const bool hasFill = (m_color.alpha() > 0);
-  const bool hasBorder = (m_borderWidth > 0.0 && m_borderColor.alpha() > 0);
+  const bool hasBorder = (m_borderWidth > 1e-4 && m_borderColor.alpha() > 0);
   if (w <= 0.0 || h <= 0.0 || (!hasFill && !hasBorder)) {
     delete oldNode;
     return nullptr;
   }
 
+  const CornerRadii4 clamped = resolveClampedRadii(w, h, cornerRadii());
+  const bool isSharp = clamped.topLeft <= 1e-4 && clamped.topRight <= 1e-4 &&
+                       clamped.bottomRight <= 1e-4 && clamped.bottomLeft <= 1e-4;
+  const bool useFlatFastPath = isSharp && !hasBorder;
+
+  const auto isContinuousNode = [](const QSGNode* n) noexcept -> bool {
+    if (!n || n->type() != QSGNode::GeometryNodeType) return false;
+    const auto* gn = static_cast<const QSGGeometryNode*>(n);
+    return gn->material() && gn->material()->type() == ContinuousRectMaterial::staticType();
+  };
+
+  if (useFlatFastPath) {
+    if (oldNode && isContinuousNode(oldNode)) {
+      delete oldNode;
+      oldNode = nullptr;
+    }
+    auto* node = static_cast<FlatRectSGNode*>(oldNode);
+    if (!node) {
+      node = new FlatRectSGNode();
+      m_dirty = true;
+    }
+    if (!m_dirty) return node;
+    m_dirty = false;
+    node->update(w, h, m_color);
+    return node;
+  }
+
+  if (oldNode && !isContinuousNode(oldNode)) {
+    delete oldNode;
+    oldNode = nullptr;
+  }
   auto* node = static_cast<ContinuousRectSGNode*>(oldNode);
   if (!node) {
     node = new ContinuousRectSGNode();
@@ -490,7 +564,6 @@ QSGNode* ContinuousRect::updatePaintNode(QSGNode* oldNode, UpdatePaintNodeData*)
   if (!m_dirty) return node;
   m_dirty = false;
 
-  const CornerRadii4 clamped = resolveClampedRadii(w, h, cornerRadii());
   node->updateQuad(w, h, clamped, m_color, m_borderColor, m_borderWidth, dpr, m_curve);
   return node;
 }
