@@ -7,6 +7,7 @@
 
 #include <QClipboard>
 #include <QCursor>
+#include <QEvent>
 #include <QFocusEvent>
 #include <QFontMetricsF>
 #include <QGuiApplication>
@@ -16,11 +17,13 @@
 #include <QInputMethodEvent>
 #include <QKeyEvent>
 #include <QLineF>
+#include <QMetaMethod>
 #include <QMouseEvent>
 #include <QPointer>
-#include <QQuickWindow>
+#include <QPointingDevice>
 #include <QStyleHints>
 #include <QTextLayout>
+#include <QTextOption>
 #include <QTouchEvent>
 #include <QWheelEvent>
 
@@ -47,9 +50,19 @@ void PointerArea::setCursorShape(Qt::CursorShape shape) {
   setCursor(QCursor(shape));
 }
 
+void PointerArea::unsetCursorShape() {
+  unsetCursor();
+}
+
 void PointerArea::setPreventStealing(bool prevent) {
   m_preventStealing = prevent;
-  if (!prevent) setKeepMouseGrab(false);
+  if (prevent && m_pressed) {
+    setKeepMouseGrab(true);
+    setKeepTouchGrab(true);
+  } else if (!prevent) {
+    setKeepMouseGrab(false);
+    setKeepTouchGrab(false);
+  }
 }
 
 void PointerArea::setHoveredState(bool h) {
@@ -64,16 +77,36 @@ void PointerArea::setPressedState(bool p) {
   emit pressedChanged();
 }
 
+void PointerArea::cancelInteraction() {
+  setKeepMouseGrab(false);
+  setKeepTouchGrab(false);
+  const bool wasPressed = m_pressed;
+  m_pressedButtons = Qt::NoButton;
+  m_suppressedClickButtons = Qt::NoButton;
+  QPointer<PointerArea> self(this);
+  setHoveredState(false);
+  if (!self) return;
+  if (wasPressed) {
+    setPressedState(false);
+    if (!self) return;
+    emit canceled();
+  }
+}
+
 void PointerArea::hoverEnterEvent(QHoverEvent* ev) {
   if (!isEnabled()) return;
+  QPointer<PointerArea> self(this);
   setHoveredState(true);
-  if (ev) emit positionChanged(ev->position(), Qt::NoButton, ev->modifiers());
+  if (!self || !ev) return;
+  emit positionChanged(ev->position(), Qt::NoButton, ev->modifiers());
 }
 
 void PointerArea::hoverMoveEvent(QHoverEvent* ev) {
   if (!isEnabled()) return;
+  QPointer<PointerArea> self(this);
   setHoveredState(true);
-  if (ev) emit positionChanged(ev->position(), Qt::NoButton, ev->modifiers());
+  if (!self || !ev) return;
+  emit positionChanged(ev->position(), Qt::NoButton, ev->modifiers());
 }
 
 void PointerArea::hoverLeaveEvent(QHoverEvent*) {
@@ -81,91 +114,165 @@ void PointerArea::hoverLeaveEvent(QHoverEvent*) {
 }
 
 void PointerArea::mousePressEvent(QMouseEvent* ev) {
-  if (!ev || !isEnabled()) {
+  if (!ev || !isEnabled() || !(ev->button() & acceptedMouseButtons())) {
     if (ev) ev->ignore();
     return;
   }
   ev->accept();
-  m_suppressNextClick = false;
-  m_pressButton = ev->button();
-  if (m_preventStealing) setKeepMouseGrab(true);
-  setPressedState(true);
-  emit pressed(ev->position(), ev->button(), ev->modifiers());
+  const Qt::MouseButton btn = ev->button();
+  const QPointF pos = ev->position();
+  const Qt::KeyboardModifiers mods = ev->modifiers();
+  m_suppressedClickButtons &= ~btn;
+  m_pressedButtons |= btn;
+  if (m_preventStealing) {
+    setKeepMouseGrab(true);
+    setKeepTouchGrab(true);
+  }
+  QPointer<PointerArea> self(this);
+  if (acceptHoverEvents()) {
+    setHoveredState(contains(pos));
+    if (!self) return;
+  }
+  setPressedState(m_pressedButtons != Qt::NoButton);
+  if (!self) return;
+  emit pressed(pos, btn, mods);
 }
 
 void PointerArea::mouseMoveEvent(QMouseEvent* ev) {
   if (!ev || !isEnabled()) return;
   if (m_pressed) {
     ev->accept();
-    emit positionChanged(ev->position(), ev->buttons(), ev->modifiers());
+    const QPointF pos = ev->position();
+    const Qt::MouseButtons btns = ev->buttons();
+    const Qt::KeyboardModifiers mods = ev->modifiers();
+    QPointer<PointerArea> self(this);
+    if (acceptHoverEvents()) {
+      setHoveredState(contains(pos));
+      if (!self) return;
+    }
+    emit positionChanged(pos, btns, mods);
   }
 }
 
 void PointerArea::mouseReleaseEvent(QMouseEvent* ev) {
   if (!ev) return;
-  const bool wasPressed = m_pressed;
-  const Qt::MouseButton btn = ev->button() != Qt::NoButton ? ev->button() : m_pressButton;
-  const bool allReleased = (ev->buttons() == Qt::NoButton);
-  if (allReleased) {
+  const Qt::MouseButton btn = ev->button();
+  if (btn != Qt::NoButton && !(btn & acceptedMouseButtons())) {
+    ev->ignore();
+    return;
+  }
+  const QPointF pos = ev->position();
+  const Qt::KeyboardModifiers mods = ev->modifiers();
+  const bool wasButtonPressed = (btn != Qt::NoButton)
+                                    ? ((m_pressedButtons & btn) != 0)
+                                    : (m_pressedButtons != Qt::NoButton);
+  const bool suppressClick = (btn != Qt::NoButton)
+                                 ? ((m_suppressedClickButtons & btn) != 0)
+                                 : (m_suppressedClickButtons != Qt::NoButton);
+  if (btn != Qt::NoButton) {
+    m_pressedButtons &= ~btn;
+    m_suppressedClickButtons &= ~btn;
+  } else {
+    m_pressedButtons = Qt::NoButton;
+    m_suppressedClickButtons = Qt::NoButton;
+  }
+  if ((ev->buttons() & acceptedMouseButtons()) == Qt::NoButton) {
+    m_pressedButtons = Qt::NoButton;
+    m_suppressedClickButtons = Qt::NoButton;
+  }
+  const bool stillPressed = (m_pressedButtons != Qt::NoButton);
+  if (!stillPressed) {
     setKeepMouseGrab(false);
-    setPressedState(false);
-    m_pressButton = Qt::NoButton;
-    if (acceptHoverEvents()) {
-      setHoveredState(contains(ev->position()));
-    }
+    setKeepTouchGrab(false);
   }
   ev->accept();
-  if (!wasPressed) return;
-  emit released(ev->position(), btn, ev->modifiers());
-  const bool suppressClick = m_suppressNextClick;
-  m_suppressNextClick = false;
-  if (!suppressClick && isEnabled() && contains(ev->position())) {
-    emit clicked(ev->position(), btn, ev->modifiers());
+  QPointer<PointerArea> self(this);
+  setPressedState(stillPressed);
+  if (!self) return;
+  if (!stillPressed && acceptHoverEvents()) {
+    setHoveredState(contains(pos));
+    if (!self) return;
+  }
+  if (!wasButtonPressed) return;
+  emit released(pos, btn, mods);
+  if (!self) return;
+  if (!suppressClick && isEnabled() && contains(pos)) {
+    emit clicked(pos, btn, mods);
   }
 }
 
 void PointerArea::mouseDoubleClickEvent(QMouseEvent* ev) {
-  if (!ev || !isEnabled()) return;
+  if (!ev || !isEnabled() || !(ev->button() & acceptedMouseButtons())) {
+    if (ev) ev->ignore();
+    return;
+  }
   ev->accept();
-  m_pressButton = ev->button();
-  m_suppressNextClick = true;
-  if (m_preventStealing) setKeepMouseGrab(true);
+  const Qt::MouseButton btn = ev->button();
+  const QPointF pos = ev->position();
+  const Qt::KeyboardModifiers mods = ev->modifiers();
+  const bool hasDbl = isSignalConnected(QMetaMethod::fromSignal(&PointerArea::doubleClicked));
+  m_pressedButtons |= btn;
+  if (m_preventStealing) {
+    setKeepMouseGrab(true);
+    setKeepTouchGrab(true);
+  }
+  QPointer<PointerArea> self(this);
   setPressedState(true);
-  emit doubleClicked(ev->position(), ev->button(), ev->modifiers());
+  if (!self) return;
+  if (hasDbl) {
+    m_suppressedClickButtons |= btn;
+    emit doubleClicked(pos, btn, mods);
+  }
 }
 
 void PointerArea::mouseUngrabEvent() {
-  setKeepMouseGrab(false);
-  m_suppressNextClick = false;
-  if (m_pressed) {
-    m_pressButton = Qt::NoButton;
-    setPressedState(false);
-    emit canceled();
-  }
+  cancelInteraction();
+}
+
+void PointerArea::touchUngrabEvent() {
+  cancelInteraction();
 }
 
 void PointerArea::itemChange(ItemChange change, const ItemChangeData& value) {
   QQuickItem::itemChange(change, value);
-  if ((change == ItemVisibleHasChanged || change == ItemEnabledHasChanged) && !value.boolValue) {
-    setKeepMouseGrab(false);
-    m_suppressNextClick = false;
-    setHoveredState(false);
-    if (m_pressed) {
-      m_pressButton = Qt::NoButton;
-      setPressedState(false);
-      emit canceled();
-    }
+  const bool lostState =
+      ((change == ItemVisibleHasChanged || change == ItemEnabledHasChanged) && !value.boolValue) ||
+      (change == ItemSceneChange && !value.window);
+  if (lostState) {
+    cancelInteraction();
   }
 }
+
+namespace {
+
+[[nodiscard]] bool isTouchSynthesizedMouse(const QMouseEvent* me) noexcept {
+  if (!me) return false;
+  if (me->source() != Qt::MouseEventNotSynthesized) return true;
+  const auto* dev = me->pointingDevice();
+  return dev && dev->type() == QInputDevice::DeviceType::TouchScreen;
+}
+
+[[nodiscard]] qreal dragThresholdPx() {
+  const QStyleHints* hints = QGuiApplication::styleHints();
+  return static_cast<qreal>(hints ? hints->startDragDistance() : 10);
+}
+
+} // namespace
 
 SmoothScrollArea::SmoothScrollArea(QQuickItem* parent)
     : QQuickItem(parent) {
   setClip(true);
   setAcceptTouchEvents(true);
+  setFiltersChildMouseEvents(true);
   m_content = new QQuickItem(this);
 }
 
 void SmoothScrollArea::setContentY(qreal y) {
+  cancelWheelAnim();
+  applyContentY(y);
+}
+
+void SmoothScrollArea::applyContentY(qreal y) {
   const qreal maxY = std::max<qreal>(0.0, m_contentH - height());
   const qreal clamped = std::clamp<qreal>(y, 0.0, maxY);
   if (std::abs(m_contentY - clamped) < 1e-4) return;

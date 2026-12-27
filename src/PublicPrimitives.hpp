@@ -8,13 +8,17 @@
 #include <QString>
 #include <QTimer>
 
+#include <memory>
+#include <utility>
 #include <vector>
 
+class QEvent;
 class QFocusEvent;
 class QHoverEvent;
 class QInputMethodEvent;
 class QKeyEvent;
 class QMouseEvent;
+class QTextLayout;
 class QTouchEvent;
 class QWheelEvent;
 
@@ -35,6 +39,7 @@ public:
 
   void setAcceptedButtons(Qt::MouseButtons buttons);
   void setCursorShape(Qt::CursorShape shape);
+  void unsetCursorShape();
   void setPreventStealing(bool prevent);
 
 signals:
@@ -56,17 +61,19 @@ protected:
   void mouseReleaseEvent(QMouseEvent* ev) override;
   void mouseDoubleClickEvent(QMouseEvent* ev) override;
   void mouseUngrabEvent() override;
+  void touchUngrabEvent() override;
   void itemChange(ItemChange change, const ItemChangeData& value) override;
 
 private:
   void setHoveredState(bool h);
   void setPressedState(bool p);
+  void cancelInteraction();
 
   bool m_hovered = false;
   bool m_pressed = false;
   bool m_preventStealing = false;
-  bool m_suppressNextClick = false;
-  Qt::MouseButton m_pressButton = Qt::NoButton;
+  Qt::MouseButtons m_pressedButtons = Qt::NoButton;
+  Qt::MouseButtons m_suppressedClickButtons = Qt::NoButton;
 };
 
 // Vertical scroll container with accelerated wheel, touchpad, nested scroll
