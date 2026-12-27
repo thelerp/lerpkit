@@ -108,9 +108,12 @@ FlexItem* Sidebar::setTitleHeader(Window* win, const QString& title, QQuickItem*
 void Sidebar::addSection(const QString& title) {
   if (title.trimmed().isEmpty()) {
     if (m_rows.empty()) return;
-    auto* gap = new Spacer();
-    gap->setImplicitHeight(14.0);
-    m_scroll->content()->addChild(gap, 0.0);
+    auto* sepWrap = new FlexItem(FlexDirection::Row);
+    sepWrap->setPadding(6.0, 10.0);
+    auto* sep = new Divider(false);
+    sep->setOpacity(Tokens::Opacity::MutedSep);
+    sepWrap->addChild(sep, 1.0);
+    m_scroll->content()->addChild(sepWrap, 0.0);
     return;
   }
   if (!m_rows.empty()) {
