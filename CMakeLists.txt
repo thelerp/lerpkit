@@ -10,6 +10,7 @@ set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
 set(CMAKE_INSTALL_RPATH "$ORIGIN:$ORIGIN/../lib")
 
 include(CMakePackageConfigHelpers)
+include(CheckCXXSourceCompiles)
 include(cmake/LerpKitHardening.cmake)
 
 option(LERPKIT_BUILD_SHOWCASE "Build LerpKit UI showcase example" OFF)
@@ -172,7 +173,86 @@ else()
   endif()
 endif()
 
-# Qt private runtime adapter (LayerShell + SharedRenderLoop) isolated from liblerpkit.so.
+# Discover ext-session-lock-v1.xml via wayland-protocols pkg-config (or standard paths)
+set(LERP_HAS_SESSION_LOCK_SUPPORT OFF)
+if(LERP_HAS_LAYER_SHELL_SUPPORT)
+  set(_wp_search_dirs "")
+  if(PkgConfig_FOUND)
+    pkg_check_modules(WAYLAND_PROTOCOLS QUIET wayland-protocols)
+    if(WAYLAND_PROTOCOLS_FOUND)
+      pkg_get_variable(_wp_pkgdatadir wayland-protocols pkgdatadir)
+      if(_wp_pkgdatadir)
+        list(APPEND _wp_search_dirs "${_wp_pkgdatadir}")
+      endif()
+    endif()
+  endif()
+  list(APPEND _wp_search_dirs
+    /opt/lerp/share/wayland-protocols
+    /usr/share/wayland-protocols
+    /usr/local/share/wayland-protocols
+    "${CMAKE_CURRENT_SOURCE_DIR}/protocols"
+  )
+  find_file(EXT_SESSION_LOCK_XML
+    NAMES
+      staging/ext-session-lock/ext-session-lock-v1.xml
+      ext-session-lock-v1.xml
+    PATHS ${_wp_search_dirs}
+    NO_DEFAULT_PATH
+  )
+  if(EXT_SESSION_LOCK_XML)
+    set(LERP_HAS_SESSION_LOCK_SUPPORT ON)
+    set(_sl_c_hdr "${GEN_WL_DIR}/wayland-ext-session-lock-v1-client-protocol.h")
+    set(_sl_c_src "${GEN_WL_DIR}/wayland-ext-session-lock-v1-protocol.c")
+    set(_sl_qhdr  "${GEN_WL_DIR}/qwayland-ext-session-lock-v1.h")
+    set(_sl_qsrc  "${GEN_WL_DIR}/qwayland-ext-session-lock-v1.cpp")
+    add_custom_command(
+      OUTPUT "${_sl_c_hdr}"
+      COMMAND "${WAYLAND_SCANNER}" client-header "${EXT_SESSION_LOCK_XML}" "${_sl_c_hdr}"
+      DEPENDS "${EXT_SESSION_LOCK_XML}"
+      COMMENT "wayland-scanner: generating client-header for ext-session-lock-v1"
+    )
+    add_custom_command(
+      OUTPUT "${_sl_c_src}"
+      COMMAND "${WAYLAND_SCANNER}" private-code "${EXT_SESSION_LOCK_XML}" "${_sl_c_src}"
+      DEPENDS "${EXT_SESSION_LOCK_XML}"
+      COMMENT "wayland-scanner: generating private-code for ext-session-lock-v1"
+    )
+    add_custom_command(
+      OUTPUT "${_sl_qhdr}"
+      COMMAND "${QT_WAYLAND_SCANNER}" client-header "${EXT_SESSION_LOCK_XML}" > "${_sl_qhdr}"
+      DEPENDS "${EXT_SESSION_LOCK_XML}" "${_sl_c_hdr}"
+      COMMENT "qtwaylandscanner: generating C++ header for ext-session-lock-v1"
+    )
+    add_custom_command(
+      OUTPUT "${_sl_qsrc}"
+      COMMAND "${QT_WAYLAND_SCANNER}" client-code "${EXT_SESSION_LOCK_XML}" > "${_sl_qsrc}"
+      DEPENDS "${EXT_SESSION_LOCK_XML}" "${_sl_qhdr}"
+      COMMENT "qtwaylandscanner: generating C++ code for ext-session-lock-v1"
+    )
+    list(APPEND SHIM_WAYLAND_SOURCES "${_sl_c_hdr}" "${_sl_c_src}" "${_sl_qhdr}" "${_sl_qsrc}")
+    set_source_files_properties("${_sl_qsrc}" PROPERTIES COMPILE_OPTIONS "-Wno-shadow")
+    message(STATUS "LerpKit: ext-session-lock-v1 enabled (${EXT_SESSION_LOCK_XML})")
+  else()
+    message(WARNING "ext-session-lock-v1.xml not found — session-lock disabled")
+  endif()
+endif()
+
+# Detect Qt 6.10+ QWaylandShellSurface::commitSurfaceRole() override availability.
+if(LERP_HAS_SESSION_LOCK_SUPPORT)
+  set(CMAKE_REQUIRED_LIBRARIES Qt6::Core Qt6::Gui Qt6::WaylandClient Qt6::WaylandClientPrivate)
+  check_cxx_source_compiles("
+    #include <QtWaylandClient/private/qwaylandshellsurface_p.h>
+    struct Probe : QtWaylandClient::QWaylandShellSurface {
+      using QtWaylandClient::QWaylandShellSurface::QWaylandShellSurface;
+      bool commitSurfaceRole() const override { return false; }
+    };
+    int main() { return 0; }
+  " LERP_QT_SHELL_SURFACE_HAS_COMMIT_ROLE)
+  unset(CMAKE_REQUIRED_LIBRARIES)
+  message(STATUS "LerpKit: QWaylandShellSurface::commitSurfaceRole()=${LERP_QT_SHELL_SURFACE_HAS_COMMIT_ROLE}")
+endif()
+
+# Qt private runtime adapter (LayerShell + SessionLock + SharedRenderLoop) isolated from liblerpkit.so.
 add_library(lerpkit-qt-shim SHARED
   ${SHIM_WAYLAND_SOURCES}
   "${LERPKIT_RUNTIME_DIR}/SharedRenderLoop.hpp"
@@ -180,6 +260,8 @@ add_library(lerpkit-qt-shim SHARED
   "${LERPKIT_RUNTIME_DIR}/SharedRenderLoop.cpp"
   "${LERPKIT_RUNTIME_DIR}/LayerShell.hpp"
   "${LERPKIT_RUNTIME_DIR}/LayerShell.cpp"
+  "${LERPKIT_RUNTIME_DIR}/SessionLock.hpp"
+  "${LERPKIT_RUNTIME_DIR}/SessionLock.cpp"
 )
 set_target_properties(lerpkit-qt-shim PROPERTIES
   AUTOMOC ON
@@ -205,6 +287,12 @@ if(TARGET PkgConfig::WAYLAND_CLIENT)
 endif()
 if(LERP_HAS_LAYER_SHELL_SUPPORT)
   target_compile_definitions(lerpkit-qt-shim PRIVATE LERP_HAS_LAYER_SHELL=1)
+endif()
+if(LERP_HAS_SESSION_LOCK_SUPPORT)
+  target_compile_definitions(lerpkit-qt-shim PRIVATE LERP_HAS_SESSION_LOCK=1)
+endif()
+if(LERP_QT_SHELL_SURFACE_HAS_COMMIT_ROLE)
+  target_compile_definitions(lerpkit-qt-shim PRIVATE LERP_QT_SHELL_SURFACE_HAS_COMMIT_ROLE=1)
 endif()
 lerp_apply_hardening(lerpkit-qt-shim ALLOW_UNUSED_PARAM NO_QT_STRICT)
 

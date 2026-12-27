@@ -4,6 +4,9 @@
 #include <QSize>
 #include <QString>
 
+#include <functional>
+
+class QScreen;
 class QWindow;
 struct wl_surface;
 
@@ -60,6 +63,32 @@ bool clearWindowInputRegion(QWindow* window);
 // Returns the native Wayland wl_surface* for `window`, or nullptr if not yet
 // created or running on a non-Wayland platform.
 [[nodiscard]] ::wl_surface* waylandSurfaceForWindow(QWindow* window);
+
+// Callbacks for Wayland ext-session-lock-v1 lifecycle events (invoked on GUI thread).
+struct SessionLockCallbacks {
+  std::function<void()> onLocked;
+  std::function<void()> onFinished;
+};
+
+// Acquires a native Wayland ext-session-lock-v1 lock on the active display.
+// Safe no-op returning false on non-Wayland platforms or when unsupported.
+bool acquireSessionLock(const SessionLockCallbacks& callbacks = {});
+
+// Returns true when an ext-session-lock-v1 lock object is currently held.
+[[nodiscard]] bool isSessionLockActive();
+
+// Returns true when the compositor has confirmed the lock via ext_session_lock_v1.locked.
+[[nodiscard]] bool isSessionLocked();
+
+// Attaches a native Wayland ext_session_lock_surface_v1 role to `window` for `screen`
+// (defaulting to `window->screen()`). Call before `window->show()` while locked.
+// Safe no-op returning false on non-Wayland platforms or when no lock is active.
+bool configureSessionLockSurface(QWindow* window, QScreen* screen = nullptr);
+
+// Unlocks the active ext-session-lock-v1 session (unlock_and_destroy when locked,
+// destroy otherwise), destroys lock surfaces, and runs wl_display_roundtrip().
+// Safe no-op returning false when no lock is active.
+bool unlockSessionLock();
 
 // Installs LerpKit's single-threaded shared QRhi/QSGRenderContext render loop.
 void installSharedRenderLoop(bool shareRenderContext = true);

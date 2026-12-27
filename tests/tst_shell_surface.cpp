@@ -244,9 +244,14 @@ int main(int argc, char* argv[]) {
     assert(!configureLayerSurface(nullptr, cfg));
     assert(!setWindowInputRegion(nullptr, QRegion()));
     assert(!clearWindowInputRegion(nullptr));
+    assert(!configureSessionLockSurface(nullptr, nullptr));
+    assert(!isSessionLockActive());
+    assert(!isSessionLocked());
+    assert(!acquireSessionLock());
+    assert(!unlockSessionLock());
   }
 
-  // 2. Offscreen safe no-ops for layer-shell & input region APIs
+  // 2. Offscreen safe no-ops for layer-shell, session-lock & input region APIs
   {
     QQuickWindow win;
     win.resize(400, 64);
@@ -265,6 +270,7 @@ int main(int argc, char* argv[]) {
     cfg.explicitSize = QSize(400, 64);
 
     assert(!configureLayerSurface(&win, cfg));
+    assert(!configureSessionLockSurface(&win, win.screen()));
     assert(!setWindowInputRegion(&win, QRegion(QRect(10, 10, 380, 44))));
     assert(!setWindowInputRegion(&win, QRegion()));
     assert(!clearWindowInputRegion(&win));

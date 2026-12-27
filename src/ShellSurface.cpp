@@ -1,6 +1,7 @@
 #include "lerp/kit/ShellSurface.hpp"
 
 #include "LayerShell.hpp"
+#include "SessionLock.hpp"
 #include "SharedRenderLoopApi.hpp"
 
 #include <QGuiApplication>
@@ -41,6 +42,26 @@ bool clearWindowInputRegion(QWindow* window) {
 
 ::wl_surface* waylandSurfaceForWindow(QWindow* window) {
   return runtime::waylandSurfaceForWindow(window);
+}
+
+bool acquireSessionLock(const SessionLockCallbacks& callbacks) {
+  return runtime::acquireSessionLock(callbacks);
+}
+
+bool isSessionLockActive() {
+  return runtime::isSessionLockActive();
+}
+
+bool isSessionLocked() {
+  return runtime::isSessionLocked();
+}
+
+bool configureSessionLockSurface(QWindow* window, QScreen* screen) {
+  return runtime::configureSessionLockSurface(window, screen);
+}
+
+bool unlockSessionLock() {
+  return runtime::unlockSessionLock();
 }
 
 void installSharedRenderLoop(bool shareRenderContext) {
