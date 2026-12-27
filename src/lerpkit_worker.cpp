@@ -86,7 +86,11 @@ std::string resolveTrustedPlugin(const std::string& appName) {
 
   std::error_code ec;
   fs::path self = fs::read_symlink("/proc/self/exe", ec);
-  if (!ec) trustedDirs.push_back(self.parent_path());
+  if (!ec) {
+    trustedDirs.push_back(self.parent_path().parent_path() / "lib" / "lerpkit");
+    trustedDirs.push_back(self.parent_path());
+  }
+  trustedDirs.push_back(fs::path("/opt/lerp/current/lib/lerpkit"));
   if (const char* home = std::getenv("HOME"); home && *home) {
     trustedDirs.push_back(fs::path(home) / ".local" / "lib" / "lerpkit");
   }

@@ -7,7 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
-set(CMAKE_INSTALL_RPATH "$ORIGIN:$ORIGIN/../lib:${CMAKE_INSTALL_PREFIX}/lib")
+set(CMAKE_INSTALL_RPATH "$ORIGIN:$ORIGIN/../lib")
 
 include(CMakePackageConfigHelpers)
 include(cmake/LerpKitHardening.cmake)
@@ -208,8 +208,32 @@ if(LERP_HAS_LAYER_SHELL_SUPPORT)
 endif()
 lerp_apply_hardening(lerpkit-qt-shim ALLOW_UNUSED_PARAM NO_QT_STRICT)
 
+# Compute deterministic header-ABI fingerprint across all public headers.
+# .cpp-only changes keep the tag identical; public header edits rotate the tag
+# so pre-flight ldd -r and dev-deploy catch any un-rebuilt consumers immediately.
+file(GLOB_RECURSE _LERPKIT_ABI_INPUTS CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/include/lerp/kit/*.hpp"
+)
+list(APPEND _LERPKIT_ABI_INPUTS "${LUCIDE_JS}")
+list(SORT _LERPKIT_ABI_INPUTS)
+set(_LERPKIT_ABI_MANIFEST "")
+foreach(_hdr IN LISTS _LERPKIT_ABI_INPUTS)
+  file(RELATIVE_PATH _rel "${CMAKE_CURRENT_SOURCE_DIR}" "${_hdr}")
+  file(SHA256 "${_hdr}" _sha)
+  string(APPEND _LERPKIT_ABI_MANIFEST "${_rel}:${_sha}\n")
+endforeach()
+string(SHA256 _LERPKIT_ABI_FULL "${_LERPKIT_ABI_MANIFEST}")
+string(SUBSTRING "${_LERPKIT_ABI_FULL}" 0 12 LERPKIT_ABI_TAG)
+message(STATUS "LerpKit header ABI tag: ${LERPKIT_ABI_TAG}")
+
+set(GEN_ABI_HDR "${GEN_ICON_DIR}/AbiTag.hpp")
+set(GEN_ABI_CPP "${CMAKE_CURRENT_BINARY_DIR}/generated/AbiTag.cpp")
+configure_file(cmake/AbiTag.hpp.in "${GEN_ABI_HDR}" @ONLY)
+configure_file(cmake/AbiTag.cpp.in "${GEN_ABI_CPP}" @ONLY)
+
 # liblerpkit.so: Desktop UI toolkit library
 set(LERPKIT_PUBLIC_HEADERS
+  "${GEN_ABI_HDR}"
   include/lerp/kit/LerpKit.hpp
   include/lerp/kit/LiquidGlass.hpp
   include/lerp/kit/Components.hpp
@@ -231,6 +255,7 @@ set(LERPKIT_PUBLIC_HEADERS
 )
 add_library(lerpkit SHARED
   ${LERPKIT_PUBLIC_HEADERS}
+  "${GEN_ABI_CPP}"
   "${GEN_ICON_CPP}"
   ${BLUR_WAYLAND_SOURCES}
   src/AppSettings.cpp
@@ -288,6 +313,7 @@ set_target_properties(lerpkit PROPERTIES
   SOVERSION 1
 )
 target_compile_features(lerpkit PUBLIC cxx_std_23)
+target_compile_definitions(lerpkit PRIVATE LERPKIT_BUILDING_LIBRARY=1)
 target_include_directories(lerpkit
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

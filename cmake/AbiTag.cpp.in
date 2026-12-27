@@ -1,0 +1,9 @@
+extern "C" {
+
+__attribute__((visibility("default"))) const char* lerpkit_abi_tag() noexcept {
+  return "@LERPKIT_ABI_TAG@";
+}
+
+__attribute__((visibility("default"))) void lerpkit_abi_@LERPKIT_ABI_TAG@() noexcept {}
+
+}

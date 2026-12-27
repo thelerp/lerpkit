@@ -32,7 +32,7 @@ function(lerpkit_add_app name)
     list(APPEND core_libs lerp-core-${name})
   endif()
 
-  set(_rpath "$ORIGIN;$ORIGIN/..;$ORIGIN/../lib;${CMAKE_INSTALL_PREFIX}/lib")
+  set(_rpath "$ORIGIN;$ORIGIN/..;$ORIGIN/../lib")
   if(A_EXTRA_RPATHS)
     list(APPEND _rpath ${A_EXTRA_RPATHS})
   endif()

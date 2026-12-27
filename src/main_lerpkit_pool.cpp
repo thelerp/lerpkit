@@ -122,7 +122,11 @@ bool hasTrustedPlugin(const std::string& appName) {
   const std::string filename = "liblerpkit-" + appName + ".so";
   std::error_code ec;
   fs::path self = fs::read_symlink("/proc/self/exe", ec);
-  if (!ec && fs::exists(self.parent_path() / filename, ec)) return true;
+  if (!ec) {
+    if (fs::exists(self.parent_path().parent_path() / "lib" / "lerpkit" / filename, ec)) return true;
+    if (fs::exists(self.parent_path() / filename, ec)) return true;
+  }
+  if (fs::exists(fs::path("/opt/lerp/current/lib/lerpkit") / filename, ec)) return true;
   if (const char* home = std::getenv("HOME"); home && *home) {
     if (fs::exists(fs::path(home) / ".local" / "lib" / "lerpkit" / filename, ec)) return true;
   }

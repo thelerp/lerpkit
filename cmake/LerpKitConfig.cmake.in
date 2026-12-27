@@ -1,5 +1,7 @@
 @PACKAGE_INIT@
 
+set(LERPKIT_ABI_TAG "@LERPKIT_ABI_TAG@")
+
 include(CMakeFindDependencyMacro)
 find_dependency(Qt6 REQUIRED COMPONENTS Core Gui Quick)
 
