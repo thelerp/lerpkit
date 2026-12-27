@@ -149,6 +149,7 @@ public:
   enum EchoMode { Normal = 0, Password = 1 };
 
   explicit TextInputItem(QQuickItem* parent = nullptr);
+  ~TextInputItem() override;
 
   void setText(const QString& text);
   [[nodiscard]] const QString& text() const noexcept { return m_text; }
@@ -161,18 +162,26 @@ public:
   void setSelectedTextColor(const QColor& color);
 
   void setVAlign(Qt::Alignment align);
+  void setHorizontalAlignment(Qt::Alignment align);
+  [[nodiscard]] Qt::Alignment horizontalAlignment() const noexcept { return m_hAlign; }
   void setEchoMode(EchoMode mode);
+  void setReadOnly(bool readOnly);
+  [[nodiscard]] bool isReadOnly() const noexcept { return m_readOnly; }
+  void setMaximumLength(int maxLen);
+  [[nodiscard]] int maximumLength() const noexcept { return m_maximumLength; }
   void setSelectByMouse(bool enable) noexcept { m_selectByMouse = enable; }
   void setFocusOnPress(bool enable) noexcept { m_focusOnPress = enable; }
   void setAutoScroll(bool enable) noexcept { m_autoScroll = enable; }
+  [[nodiscard]] bool hasPreedit() const noexcept { return !m_preedit.isEmpty(); }
 
   void select(int start, int end);
   void selectAll();
   void deselect();
+  [[nodiscard]] std::vector<std::pair<qreal, qreal>> visualSelectionRanges() const;
   void setCursorPosition(int pos);
   [[nodiscard]] int cursorPosition() const noexcept { return m_cursor; }
-  [[nodiscard]] bool canUndo() const noexcept { return m_undoIndex > 0; }
-  [[nodiscard]] bool canRedo() const noexcept { return m_undoIndex + 1 < m_undoStack.size(); }
+  [[nodiscard]] bool canUndo() const noexcept { return !m_readOnly && m_undoIndex > 0; }
+  [[nodiscard]] bool canRedo() const noexcept { return !m_readOnly && m_undoIndex + 1 < m_undoStack.size(); }
   void undo();
   void redo();
   void copySelection() const;
@@ -186,16 +195,20 @@ signals:
   void textChanged();
   void accepted();
   void cursorPositionChanged();
+  void preeditChanged();
 
 protected:
   void keyPressEvent(QKeyEvent* ev) override;
   void inputMethodEvent(QInputMethodEvent* ev) override;
   void mousePressEvent(QMouseEvent* ev) override;
   void mouseMoveEvent(QMouseEvent* ev) override;
+  void mouseReleaseEvent(QMouseEvent* ev) override;
   void mouseDoubleClickEvent(QMouseEvent* ev) override;
+  void mouseUngrabEvent() override;
   void focusInEvent(QFocusEvent* ev) override;
   void focusOutEvent(QFocusEvent* ev) override;
   void geometryChange(const QRectF& newGeo, const QRectF& oldGeo) override;
+  void itemChange(ItemChange change, const ItemChangeData& value) override;
 
 private:
   enum class EditKind { None, Insert, Delete, Replace };
@@ -206,9 +219,22 @@ private:
     int anchor = 0;
   };
 
+  struct VisualMetrics {
+    qreal viewW = 0.0;
+    qreal viewH = 0.0;
+    qreal textH = 0.0;
+    qreal barY = 0.0;
+    qreal alignOffset = 0.0;
+    qreal caretW = 1.5;
+  };
+
+  void ensureLayout() const;
   [[nodiscard]] QString displayString() const;
+  [[nodiscard]] VisualMetrics computeMetrics() const;
   [[nodiscard]] qreal xForPos(int pos) const;
+  [[nodiscard]] std::vector<std::pair<qreal, qreal>> computeVisualSelectionRanges(int start, int end) const;
   [[nodiscard]] int posForX(qreal localX) const;
+  [[nodiscard]] int snapToValidCursorPos(int pos) const;
   [[nodiscard]] bool hasSelection() const noexcept { return m_anchor != m_cursor; }
   [[nodiscard]] int selStart() const noexcept { return std::min(m_anchor, m_cursor); }
   [[nodiscard]] int selEnd() const noexcept { return std::max(m_anchor, m_cursor); }
@@ -216,24 +242,37 @@ private:
   [[nodiscard]] int nextCharPos(int pos) const;
   [[nodiscard]] int wordLeft(int pos) const;
   [[nodiscard]] int wordRight(int pos) const;
+  [[nodiscard]] std::pair<int, int> wordBoundsAt(int pos) const;
   void pushUndoState(EditKind kind);
+  void clearUndoStack();
   void resetUndoHistory();
   void applyUndoSnapshot(const UndoSnapshot& snap);
+  void truncateTextToMaxLen(QString& s, int maxLen = -1) const;
+  [[nodiscard]] bool shouldShowCaret() const;
+  [[nodiscard]] int effectivePreeditCursor() const noexcept;
   void updatePrimarySelection() const;
   void updateInputMethod() const;
   void finishCursorMove();
   void replaceSelection(const QString& replacement, EditKind kind = EditKind::Replace);
-  void resetCaretBlink();
+  void commitOrClearPreedit();
+  bool clearPreeditState();
+  void updateBlinkTimer();
+  void cancelDragSelection();
+  bool updateDragSelection(qreal localX);
   void syncVisuals();
 
   QString m_text;
   QString m_preedit;
+  int m_preeditCursor = -1;
   QFont m_font;
   QColor m_color = Qt::white;
   QColor m_selColor = QColor(0x0a, 0x84, 0xff);
   QColor m_selTextColor = Qt::white;
   Qt::Alignment m_vAlign = Qt::AlignVCenter;
+  Qt::Alignment m_hAlign = Qt::AlignLeft;
   EchoMode m_echoMode = Normal;
+  bool m_readOnly = false;
+  int m_maximumLength = 32767;
   bool m_selectByMouse = true;
   bool m_focusOnPress = true;
   bool m_autoScroll = true;
@@ -243,6 +282,13 @@ private:
   qreal m_scrollX = 0.0;
   bool m_caretOn = true;
 
+  mutable std::unique_ptr<QTextLayout> m_cachedLayout;
+  mutable QString m_cachedDisp;
+  mutable QFont m_cachedPhysFont;
+  mutable qreal m_cachedDpr = 0.0;
+  mutable qreal m_cachedLineW = 0.0;
+  mutable qreal m_cachedLineH = 0.0;
+
   std::vector<UndoSnapshot> m_undoStack;
   std::size_t m_undoIndex = 0;
   EditKind m_lastEditKind = EditKind::None;
@@ -251,12 +297,19 @@ private:
   QElapsedTimer m_clickTimer;
   QPointF m_lastClickPos;
   int m_clickCount = 0;
+  bool m_dragging = false;
+  bool m_tripleClickActive = false;
+  bool m_wordSelectMode = false;
+  int m_wordAnchorStart = 0;
+  int m_wordAnchorEnd = 0;
+  qreal m_lastDragX = 0.0;
 
-  ContinuousRect* m_selRect = nullptr;
+  std::vector<ContinuousRect*> m_selRects;
   TextItem* m_textView = nullptr;
   ContinuousRect* m_preeditLine = nullptr;
   ContinuousRect* m_caretRect = nullptr;
   QTimer* m_blinkTimer = nullptr;
+  QTimer* m_dragScrollTimer = nullptr;
 };
 
 } // namespace lerp::kit::detail

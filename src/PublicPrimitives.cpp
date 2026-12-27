@@ -800,14 +800,16 @@ TextInputItem::TextInputItem(QQuickItem* parent)
   setCursor(Qt::IBeamCursor);
   setFlag(ItemAcceptsInputMethod, true);
 
-  m_selRect = new ContinuousRect(this);
-  m_selRect->setRadius(3.0);
-  m_selRect->setVisible(false);
-  m_selRect->setZ(0);
+  auto* firstSel = new ContinuousRect(this);
+  firstSel->setRadius(kSelectionCornerRadius);
+  firstSel->setVisible(false);
+  firstSel->setZ(0);
+  m_selRects.push_back(firstSel);
 
   m_textView = new TextItem(this);
   m_textView->setElideMode(Qt::ElideNone);
   m_textView->setMaximumLineCount(1);
+  m_textView->setHAlign(Qt::AlignLeft);
   m_textView->setVAlign(Qt::AlignVCenter);
   m_textView->setZ(1);
 
@@ -825,16 +827,95 @@ TextInputItem::TextInputItem(QQuickItem* parent)
   m_blinkTimer->setInterval(530);
   connect(m_blinkTimer, &QTimer::timeout, this, [this]() {
     m_caretOn = !m_caretOn;
-    if (m_caretRect) m_caretRect->setVisible(hasActiveFocus() && m_caretOn);
+    if (m_caretRect) {
+      m_caretRect->setVisible(shouldShowCaret() && m_caretOn);
+    }
   });
+
+  m_dragScrollTimer = new QTimer(this);
+  m_dragScrollTimer->setInterval(30);
+  connect(m_dragScrollTimer, &QTimer::timeout, this, [this]() {
+    if (!m_dragging || !m_autoScroll || !m_selectByMouse) {
+      m_dragScrollTimer->stop();
+      return;
+    }
+    const qreal viewW = width();
+    if (viewW <= 4.0) {
+      m_dragScrollTimer->stop();
+      return;
+    }
+    ensureLayout();
+    const qreal prevScrollX = m_scrollX;
+    const qreal maxScroll = std::max<qreal>(0.0, m_cachedLineW + 2.0 - viewW);
+    if (m_lastDragX < 0.0) {
+      const qreal delta = std::clamp<qreal>(-m_lastDragX * 0.35, 4.0, 48.0);
+      m_scrollX = std::max<qreal>(0.0, m_scrollX - delta);
+    } else if (m_lastDragX > viewW) {
+      const qreal delta = std::clamp<qreal>((m_lastDragX - viewW) * 0.35, 4.0, 48.0);
+      m_scrollX = std::min<qreal>(maxScroll, m_scrollX + delta);
+    } else {
+      m_dragScrollTimer->stop();
+      return;
+    }
+    const bool selectionChanged = updateDragSelection(m_lastDragX);
+    if (!selectionChanged && m_scrollX != prevScrollX) {
+      syncVisuals();
+    }
+  });
+
+  watchWindowActive(this, [this](bool) { updateBlinkTimer(); });
 
   resetUndoHistory();
 }
 
-void TextInputItem::resetUndoHistory() {
+TextInputItem::~TextInputItem() {
+  if (m_echoMode != Normal) {
+    m_text.fill(QChar(0));
+    m_preedit.fill(QChar(0));
+  }
+  clearUndoStack();
+}
+
+bool TextInputItem::clearPreeditState() {
+  if (m_preedit.isEmpty()) {
+    m_preeditCursor = -1;
+    return false;
+  }
+  if (m_echoMode != Normal) {
+    m_preedit.fill(QChar(0));
+  }
+  m_preedit.clear();
+  m_preeditCursor = -1;
+  return true;
+}
+
+void TextInputItem::commitOrClearPreedit() {
+  if (m_preedit.isEmpty()) return;
+  QPointer<TextInputItem> self(this);
+  if (QInputMethod* im = QGuiApplication::inputMethod()) {
+    im->commit();
+    if (!self) return;
+  }
+  if (!m_preedit.isEmpty()) {
+    const bool preeditCleared = clearPreeditState();
+    syncVisuals();
+    if (preeditCleared) emit preeditChanged();
+  }
+}
+
+void TextInputItem::clearUndoStack() {
+  if (m_echoMode != Normal) {
+    for (auto& snap : m_undoStack) {
+      snap.text.fill(QChar(0));
+    }
+  }
   m_undoStack.clear();
   m_undoIndex = 0;
   m_lastEditKind = EditKind::None;
+}
+
+void TextInputItem::resetUndoHistory() {
+  clearUndoStack();
   if (m_echoMode != Password) {
     m_undoStack.push_back(UndoSnapshot{m_text, m_cursor, m_anchor});
   }
@@ -842,8 +923,7 @@ void TextInputItem::resetUndoHistory() {
 
 void TextInputItem::pushUndoState(EditKind kind) {
   if (m_echoMode == Password) {
-    m_undoStack.clear();
-    m_undoIndex = 0;
+    clearUndoStack();
     return;
   }
   if (m_undoStack.empty()) {
@@ -882,26 +962,42 @@ void TextInputItem::pushUndoState(EditKind kind) {
 void TextInputItem::applyUndoSnapshot(const UndoSnapshot& s) {
   const bool changed = (m_text != s.text);
   m_text = s.text;
-  m_preedit.clear();
-  m_cursor = std::clamp(s.cursor, 0, static_cast<int>(m_text.size()));
-  m_anchor = std::clamp(s.anchor, 0, static_cast<int>(m_text.size()));
+  const bool preeditCleared = clearPreeditState();
+  m_cursor = snapToValidCursorPos(s.cursor);
+  m_anchor = snapToValidCursorPos(s.anchor);
   m_lastEditKind = EditKind::None;
-  resetCaretBlink();
+  updateBlinkTimer();
   syncVisuals();
   updatePrimarySelection();
   updateInputMethod();
-  if (changed) emit textChanged();
+  QPointer<TextInputItem> self(this);
+  if (preeditCleared) {
+    emit preeditChanged();
+    if (!self) return;
+  }
+  if (changed) {
+    emit textChanged();
+    if (!self) return;
+  }
   emit cursorPositionChanged();
 }
 
 void TextInputItem::undo() {
-  if (!canUndo() || m_echoMode == Password) return;
-  applyUndoSnapshot(m_undoStack[--m_undoIndex]);
+  if (m_readOnly || !canUndo() || m_echoMode == Password) return;
+  QPointer<TextInputItem> self(this);
+  commitOrClearPreedit();
+  if (!self || m_readOnly || !canUndo() || m_echoMode == Password) return;
+  const UndoSnapshot snap = m_undoStack[--m_undoIndex];
+  applyUndoSnapshot(snap);
 }
 
 void TextInputItem::redo() {
-  if (!canRedo() || m_echoMode == Password) return;
-  applyUndoSnapshot(m_undoStack[++m_undoIndex]);
+  if (m_readOnly || !canRedo() || m_echoMode == Password) return;
+  QPointer<TextInputItem> self(this);
+  commitOrClearPreedit();
+  if (!self || m_readOnly || !canRedo() || m_echoMode == Password) return;
+  const UndoSnapshot snap = m_undoStack[++m_undoIndex];
+  applyUndoSnapshot(snap);
 }
 
 void TextInputItem::copySelection() const {
@@ -912,17 +1008,17 @@ void TextInputItem::copySelection() const {
 }
 
 void TextInputItem::cutSelection() {
-  if (!hasSelection() || m_echoMode == Password) return;
+  if (m_readOnly || !hasSelection() || m_echoMode == Password) return;
   copySelection();
   replaceSelection(QString(), EditKind::Replace);
 }
 
 void TextInputItem::pasteFromClipboard(bool primarySelection) {
+  if (m_readOnly) return;
   QClipboard* cb = QGuiApplication::clipboard();
   if (!cb) return;
-  const QClipboard::Mode mode = (primarySelection && cb->supportsSelection())
-                                    ? QClipboard::Selection
-                                    : QClipboard::Clipboard;
+  if (primarySelection && !cb->supportsSelection()) return;
+  const QClipboard::Mode mode = primarySelection ? QClipboard::Selection : QClipboard::Clipboard;
   QString pasted = cb->text(mode);
   pasted.replace(QLatin1Char('\r'), QLatin1Char(' '));
   pasted.replace(QLatin1Char('\n'), QLatin1Char(' '));
@@ -931,22 +1027,53 @@ void TextInputItem::pasteFromClipboard(bool primarySelection) {
   }
 }
 
+void TextInputItem::truncateTextToMaxLen(QString& s, int maxLen) const {
+  const int limit = (maxLen >= 0) ? maxLen : m_maximumLength;
+  if (limit <= 0 || static_cast<int>(s.size()) <= limit) return;
+  int cut = limit;
+  if (cut > 0 && s[cut - 1].isHighSurrogate()) --cut;
+  s.truncate(cut);
+}
+
+bool TextInputItem::shouldShowCaret() const {
+  return hasActiveFocus() && isVisible() && isItemWindowActive(this) && !m_readOnly;
+}
+
+int TextInputItem::effectivePreeditCursor() const noexcept {
+  if (m_preedit.isEmpty()) return 0;
+  const int len = static_cast<int>(m_preedit.size());
+  return std::clamp(m_preeditCursor >= 0 ? m_preeditCursor : len, 0, len);
+}
+
 void TextInputItem::setText(const QString& text) {
-  if (m_text == text) return;
-  m_text = text;
-  m_preedit.clear();
+  QString next = text;
+  truncateTextToMaxLen(next);
+  if (m_text == next && m_preedit.isEmpty()) return;
+  const bool textDiff = (m_text != next);
+  if (m_echoMode != Normal) m_text.fill(QChar(0));
+  m_text = next;
+  const bool preeditCleared = clearPreeditState();
   m_cursor = static_cast<int>(m_text.size());
   m_anchor = m_cursor;
   resetUndoHistory();
   syncVisuals();
   updateInputMethod();
-  emit textChanged();
+  QPointer<TextInputItem> self(this);
+  if (preeditCleared) {
+    emit preeditChanged();
+    if (!self) return;
+  }
+  if (textDiff) {
+    emit textChanged();
+    if (!self) return;
+  }
   emit cursorPositionChanged();
 }
 
 void TextInputItem::setFont(const QFont& font) {
   if (m_font == font) return;
   m_font = font;
+  m_cachedLayout.reset();
   if (m_textView) m_textView->setFont(font);
   syncVisuals();
 }
@@ -961,7 +1088,9 @@ void TextInputItem::setColor(const QColor& color) {
 
 void TextInputItem::setSelectionColor(const QColor& color) {
   m_selColor = color;
-  if (m_selRect) m_selRect->setColor(color);
+  for (ContinuousRect* r : m_selRects) {
+    if (r) r->setColor(color);
+  }
 }
 
 void TextInputItem::setSelectedTextColor(const QColor& color) {
@@ -976,22 +1105,56 @@ void TextInputItem::setVAlign(Qt::Alignment align) {
   syncVisuals();
 }
 
-void TextInputItem::setEchoMode(EchoMode mode) {
-  if (m_echoMode == mode) return;
-  m_echoMode = mode;
-  if (mode == Password) {
-    m_undoStack.clear();
-    m_undoIndex = 0;
-  } else {
-    resetUndoHistory();
-  }
+void TextInputItem::setHorizontalAlignment(Qt::Alignment align) {
+  const Qt::Alignment h = align & Qt::AlignHorizontal_Mask;
+  const Qt::Alignment normalized = h ? h : Qt::AlignLeft;
+  if (m_hAlign == normalized) return;
+  m_hAlign = normalized;
   syncVisuals();
 }
 
+void TextInputItem::setEchoMode(EchoMode mode) {
+  if (m_echoMode == mode) return;
+  m_echoMode = mode;
+  m_cachedLayout.reset();
+  resetUndoHistory();
+  syncVisuals();
+  updateInputMethod();
+}
+
+void TextInputItem::setReadOnly(bool readOnly) {
+  if (m_readOnly == readOnly) return;
+  m_readOnly = readOnly;
+  if (m_readOnly) {
+    QPointer<TextInputItem> self(this);
+    commitOrClearPreedit();
+    if (!self) return;
+  }
+  updateBlinkTimer();
+  updateInputMethod();
+}
+
+void TextInputItem::setMaximumLength(int maxLen) {
+  if (m_maximumLength == maxLen) return;
+  m_maximumLength = maxLen;
+  if (m_maximumLength > 0 && static_cast<int>(m_text.size()) > m_maximumLength) {
+    truncateTextToMaxLen(m_text);
+    m_cursor = snapToValidCursorPos(m_cursor);
+    m_anchor = snapToValidCursorPos(m_anchor);
+    resetUndoHistory();
+    syncVisuals();
+    updateInputMethod();
+    QPointer<TextInputItem> self(this);
+    emit textChanged();
+    if (!self) return;
+    emit cursorPositionChanged();
+  }
+}
+
 void TextInputItem::select(int start, int end) {
-  const int len = static_cast<int>(m_text.size());
-  m_anchor = std::clamp(start, 0, len);
-  m_cursor = std::clamp(end, 0, len);
+  m_anchor = snapToValidCursorPos(start);
+  m_cursor = snapToValidCursorPos(end);
+  m_lastEditKind = EditKind::None;
   syncVisuals();
   updatePrimarySelection();
   updateInputMethod();
@@ -1004,15 +1167,22 @@ void TextInputItem::selectAll() {
 
 void TextInputItem::deselect() {
   m_anchor = m_cursor;
+  m_lastEditKind = EditKind::None;
   syncVisuals();
   updateInputMethod();
 }
 
+std::vector<std::pair<qreal, qreal>> TextInputItem::visualSelectionRanges() const {
+  if (!hasSelection() || !m_preedit.isEmpty()) return {};
+  return computeVisualSelectionRanges(selStart(), selEnd());
+}
+
 void TextInputItem::setCursorPosition(int pos) {
-  const int clamped = std::clamp(pos, 0, static_cast<int>(m_text.size()));
+  const int clamped = snapToValidCursorPos(pos);
   m_cursor = clamped;
   m_anchor = clamped;
-  resetCaretBlink();
+  m_lastEditKind = EditKind::None;
+  updateBlinkTimer();
   syncVisuals();
   updateInputMethod();
   emit cursorPositionChanged();
@@ -1020,15 +1190,22 @@ void TextInputItem::setCursorPosition(int pos) {
 
 void TextInputItem::clear() {
   if (m_text.isEmpty() && m_preedit.isEmpty()) return;
+  if (m_echoMode != Normal) m_text.fill(QChar(0));
   m_text.clear();
-  m_preedit.clear();
+  const bool preeditCleared = clearPreeditState();
   m_cursor = 0;
   m_anchor = 0;
   m_scrollX = 0.0;
   pushUndoState(EditKind::Replace);
   syncVisuals();
   updateInputMethod();
+  QPointer<TextInputItem> self(this);
+  if (preeditCleared) {
+    emit preeditChanged();
+    if (!self) return;
+  }
   emit textChanged();
+  if (!self) return;
   emit cursorPositionChanged();
 }
 
@@ -1043,26 +1220,152 @@ QString TextInputItem::displayString() const {
   return s;
 }
 
-qreal TextInputItem::xForPos(int pos) const {
+void TextInputItem::ensureLayout() const {
   const QString disp = displayString();
-  const int clamped = std::clamp(pos, 0, static_cast<int>(disp.size()));
-  if (clamped == 0) return 0.0;
-  QTextLayout tl(disp, m_font);
-  tl.beginLayout();
-  QTextLine line = tl.createLine();
-  tl.endLayout();
-  return line.isValid() ? line.cursorToX(clamped) : QFontMetricsF(m_font).horizontalAdvance(disp.left(clamped));
+  const qreal dpr = effectiveTextDpr(this);
+  const QFont physFont = makePhysicalFont(m_font, dpr);
+  if (m_cachedLayout && m_cachedDisp == disp && m_cachedPhysFont == physFont &&
+      qFuzzyCompare(m_cachedDpr, dpr)) {
+    return;
+  }
+  m_cachedDisp = disp;
+  m_cachedPhysFont = physFont;
+  m_cachedDpr = dpr;
+  m_cachedLayout = std::make_unique<QTextLayout>(disp, physFont);
+  const QFontMetricsF fm(physFont);
+  const qreal tabStopPhys = std::max<qreal>(16.0 * dpr, fm.horizontalAdvance(QLatin1Char(' ')) * 4.0);
+  QTextOption opt;
+  opt.setTabStopDistance(tabStopPhys);
+  opt.setWrapMode(QTextOption::NoWrap);
+  m_cachedLayout->setTextOption(opt);
+  m_cachedLayout->beginLayout();
+  QTextLine line = m_cachedLayout->createLine();
+  if (line.isValid()) {
+    line.setPosition(QPointF(0.0, 0.0));
+    m_cachedLineW = line.naturalTextWidth() / dpr;
+    m_cachedLineH = line.height() / dpr;
+  } else {
+    m_cachedLineW = 0.0;
+    m_cachedLineH = fm.height() / dpr;
+  }
+  m_cachedLayout->endLayout();
+}
+
+TextInputItem::VisualMetrics TextInputItem::computeMetrics() const {
+  ensureLayout();
+  const qreal dpr = m_cachedDpr > 0.0 ? m_cachedDpr : effectiveTextDpr(this);
+  const qreal viewW = width();
+  const qreal lineH = m_cachedLineH > 0.0 ? m_cachedLineH : QFontMetricsF(m_font).height();
+  const qreal viewH = height() > 0.0 ? height() : std::ceil(lineH);
+  const qreal textH = std::min(viewH, std::ceil(lineH) + 2.0);
+  qreal barY = 0.0;
+  if (m_vAlign & Qt::AlignVCenter) {
+    barY = snapToDpr(this, (viewH - textH) * 0.5);
+  } else if (m_vAlign & Qt::AlignBottom) {
+    barY = snapToDpr(this, viewH - textH);
+  }
+
+  const qreal caretW = std::max<qreal>(1.0 / dpr, snapToDpr(this, 1.5));
+  qreal alignOffset = 0.0;
+  if (viewW > 0.0 && m_cachedLineW + caretW < viewW) {
+    if (m_hAlign & Qt::AlignHCenter) {
+      alignOffset = snapToDpr(this, (viewW - m_cachedLineW) * 0.5);
+    } else if (m_hAlign & Qt::AlignRight) {
+      alignOffset = snapToDpr(this, std::max<qreal>(0.0, viewW - m_cachedLineW - caretW));
+    }
+  }
+  return VisualMetrics{viewW, viewH, textH, barY, alignOffset, caretW};
+}
+
+int TextInputItem::snapToValidCursorPos(int pos) const {
+  const int len = static_cast<int>(m_text.size());
+  const int clamped = std::clamp(pos, 0, len);
+  if (clamped == 0 || clamped == len) return clamped;
+  QTextLayout tl(m_text, m_font);
+  if (tl.isValidCursorPosition(clamped)) return clamped;
+  const int prev = std::clamp(tl.previousCursorPosition(clamped, QTextLayout::SkipCharacters), 0, len);
+  const int next = std::clamp(tl.nextCursorPosition(clamped, QTextLayout::SkipCharacters), 0, len);
+  return (clamped - prev <= next - clamped) ? prev : next;
+}
+
+qreal TextInputItem::xForPos(int pos) const {
+  ensureLayout();
+  const int clamped = std::clamp(pos, 0, static_cast<int>(m_cachedDisp.size()));
+  if (m_cachedDisp.isEmpty() || !m_cachedLayout || m_cachedLayout->lineCount() <= 0) {
+    return 0.0;
+  }
+  const QTextLine line = m_cachedLayout->lineAt(0);
+  const qreal xPhys = line.isValid()
+                          ? line.cursorToX(clamped)
+                          : QFontMetricsF(m_cachedPhysFont).horizontalAdvance(m_cachedDisp.left(clamped));
+  return xPhys / m_cachedDpr;
+}
+
+std::vector<std::pair<qreal, qreal>> TextInputItem::computeVisualSelectionRanges(int start, int end) const {
+  if (start >= end) return {};
+  ensureLayout();
+  if (m_cachedDisp.isEmpty() || !m_cachedLayout || m_cachedLayout->lineCount() <= 0 || m_cachedDpr <= 0.0) {
+    return {};
+  }
+  const QTextLine line = m_cachedLayout->lineAt(0);
+  if (!line.isValid()) return {};
+
+  const int len = static_cast<int>(m_cachedDisp.size());
+  const int s = std::clamp(start, 0, len);
+  const int e = std::clamp(end, s, len);
+  if (s >= e) return {};
+
+  const qreal invDpr = 1.0 / m_cachedDpr;
+  std::vector<std::pair<qreal, qreal>> spans;
+  spans.reserve(static_cast<std::size_t>(e - s));
+
+  int i = s;
+  while (i < e) {
+    int nextI = m_cachedLayout->nextCursorPosition(i, QTextLayout::SkipCharacters);
+    if (nextI <= i) nextI = i + 1;
+    if (nextI > e) nextI = e;
+
+    const qreal xLead = line.cursorToX(i, QTextLine::Leading) * invDpr;
+    const qreal xTrail = line.cursorToX(i, QTextLine::Trailing) * invDpr;
+    const qreal lo = std::min(xLead, xTrail);
+    const qreal hi = std::max(xLead, xTrail);
+    if (hi > lo) {
+      spans.emplace_back(lo, hi);
+    }
+    i = nextI;
+  }
+
+  if (spans.empty()) return spans;
+  std::sort(spans.begin(), spans.end(), [](const auto& a, const auto& b) {
+    return a.first < b.first || (a.first == b.first && a.second < b.second);
+  });
+
+  std::vector<std::pair<qreal, qreal>> merged;
+  merged.reserve(spans.size());
+  merged.push_back(spans.front());
+  constexpr qreal kMergeTol = 0.5;
+  for (std::size_t idx = 1; idx < spans.size(); ++idx) {
+    if (spans[idx].first <= merged.back().second + kMergeTol) {
+      merged.back().second = std::max(merged.back().second, spans[idx].second);
+    } else {
+      merged.push_back(spans[idx]);
+    }
+  }
+  return merged;
 }
 
 int TextInputItem::posForX(qreal localX) const {
-  const QString disp = displayString();
-  if (disp.isEmpty()) return 0;
-  QTextLayout tl(disp, m_font);
-  tl.beginLayout();
-  QTextLine line = tl.createLine();
-  tl.endLayout();
-  const qreal x = std::max<qreal>(0.0, localX + m_scrollX);
-  return line.isValid() ? std::clamp(line.xToCursor(x), 0, static_cast<int>(m_text.size())) : 0;
+  const VisualMetrics vm = computeMetrics();
+  if (m_cachedDisp.isEmpty() || !m_cachedLayout || m_cachedLayout->lineCount() <= 0) return 0;
+  const QTextLine line = m_cachedLayout->lineAt(0);
+  if (!line.isValid()) return 0;
+  const qreal xPhys = std::max<qreal>(0.0, localX - vm.alignOffset + m_scrollX) * m_cachedDpr;
+  int rawPos = line.xToCursor(xPhys);
+  const int preLen = static_cast<int>(m_preedit.size());
+  if (preLen > 0 && rawPos > m_cursor) {
+    rawPos -= std::min(rawPos - m_cursor, preLen);
+  }
+  return snapToValidCursorPos(rawPos);
 }
 
 int TextInputItem::prevCharPos(int pos) const {
@@ -1079,6 +1382,7 @@ int TextInputItem::nextCharPos(int pos) const {
 }
 
 int TextInputItem::wordLeft(int pos) const {
+  if (m_echoMode == Password) return 0;
   if (pos <= 0 || m_text.isEmpty()) return 0;
   QTextLayout tl(m_text, m_font);
   return std::clamp(tl.previousCursorPosition(pos, QTextLayout::SkipWords), 0, static_cast<int>(m_text.size()));
@@ -1086,9 +1390,46 @@ int TextInputItem::wordLeft(int pos) const {
 
 int TextInputItem::wordRight(int pos) const {
   const int len = static_cast<int>(m_text.size());
+  if (m_echoMode == Password) return len;
   if (pos >= len || m_text.isEmpty()) return len;
   QTextLayout tl(m_text, m_font);
   return std::clamp(tl.nextCursorPosition(pos, QTextLayout::SkipWords), 0, len);
+}
+
+std::pair<int, int> TextInputItem::wordBoundsAt(int pos) const {
+  const int len = static_cast<int>(m_text.size());
+  if (len <= 0) return {0, 0};
+  if (m_echoMode == Password) return {0, len};
+  QTextLayout tl(m_text, m_font);
+  auto prevPos = [&](int p) {
+    return std::clamp(tl.previousCursorPosition(p, QTextLayout::SkipCharacters), 0, len);
+  };
+  auto nextPos = [&](int p) {
+    return std::clamp(tl.nextCursorPosition(p, QTextLayout::SkipCharacters), 0, len);
+  };
+  int probe = std::clamp(pos, 0, len);
+  if (probe >= len) {
+    probe = prevPos(len);
+  } else if (probe > 0 && !tl.isValidCursorPosition(probe)) {
+    const int p = prevPos(probe);
+    const int n = nextPos(probe);
+    probe = (probe - p <= n - probe) ? p : n;
+    if (probe >= len) probe = prevPos(len);
+  }
+  const int cls = classifyCharAt(m_text, probe);
+  int s = probe;
+  while (s > 0) {
+    const int p = prevPos(s);
+    if (p == s || classifyCharAt(m_text, p) != cls) break;
+    s = p;
+  }
+  int e = nextPos(probe);
+  while (e < len && classifyCharAt(m_text, e) == cls) {
+    const int n = nextPos(e);
+    if (n == e) break;
+    e = n;
+  }
+  return {s, e};
 }
 
 void TextInputItem::updatePrimarySelection() const {
@@ -1101,12 +1442,14 @@ void TextInputItem::updatePrimarySelection() const {
 void TextInputItem::updateInputMethod() const {
   if (!hasActiveFocus()) return;
   if (QInputMethod* im = QGuiApplication::inputMethod()) {
-    im->update(Qt::ImCursorRectangle | Qt::ImSurroundingText | Qt::ImCursorPosition | Qt::ImAnchorPosition);
+    im->update(Qt::ImCursorRectangle | Qt::ImAnchorRectangle | Qt::ImSurroundingText |
+               Qt::ImCursorPosition | Qt::ImAnchorPosition);
   }
 }
 
 void TextInputItem::finishCursorMove() {
-  resetCaretBlink();
+  m_lastEditKind = EditKind::None;
+  updateBlinkTimer();
   syncVisuals();
   updatePrimarySelection();
   updateInputMethod();
@@ -1114,31 +1457,98 @@ void TextInputItem::finishCursorMove() {
 }
 
 void TextInputItem::replaceSelection(const QString& replacement, EditKind kind) {
+  if (m_readOnly) return;
+  const bool hadSelection = hasSelection();
   const int s = selStart();
   const int e = selEnd();
-  m_text.replace(s, e - s, replacement);
-  m_cursor = s + static_cast<int>(replacement.size());
+  QString rep = replacement;
+  if (m_maximumLength > 0) {
+    const int remaining = m_maximumLength - (static_cast<int>(m_text.size()) - (e - s));
+    if (remaining <= 0) {
+      if (!hadSelection) return;
+      rep.clear();
+    } else {
+      truncateTextToMaxLen(rep, remaining);
+    }
+  }
+  m_text.replace(s, e - s, rep);
+  m_cursor = s + static_cast<int>(rep.size());
   m_anchor = m_cursor;
-  pushUndoState(kind);
-  resetCaretBlink();
+  pushUndoState(hadSelection ? EditKind::Replace : kind);
+  updateBlinkTimer();
   syncVisuals();
   updateInputMethod();
+  QPointer<TextInputItem> self(this);
   emit textChanged();
+  if (!self) return;
   emit cursorPositionChanged();
 }
 
-void TextInputItem::resetCaretBlink() {
+void TextInputItem::updateBlinkTimer() {
+  if (!shouldShowCaret()) {
+    if (m_blinkTimer) m_blinkTimer->stop();
+    m_caretOn = false;
+    if (m_caretRect) m_caretRect->setVisible(false);
+    return;
+  }
+  const int flashTime = QGuiApplication::styleHints()
+                            ? QGuiApplication::styleHints()->cursorFlashTime()
+                            : 1060;
   m_caretOn = true;
-  if (hasActiveFocus()) {
-    if (m_caretRect) m_caretRect->setVisible(true);
-    if (m_blinkTimer) m_blinkTimer->start();
+  if (m_caretRect) m_caretRect->setVisible(true);
+  if (m_blinkTimer) {
+    if (flashTime <= 0) {
+      m_blinkTimer->stop();
+    } else {
+      m_blinkTimer->setInterval(std::max(100, flashTime / 2));
+      m_blinkTimer->start();
+    }
   }
 }
 
+void TextInputItem::cancelDragSelection() {
+  if (m_dragScrollTimer) m_dragScrollTimer->stop();
+  m_dragging = false;
+  m_wordSelectMode = false;
+  m_tripleClickActive = false;
+  setKeepMouseGrab(false);
+}
+
+bool TextInputItem::updateDragSelection(qreal localX) {
+  if (m_tripleClickActive) return false;
+  const int pos = posForX(localX);
+  int nextAnchor = m_anchor;
+  int nextCursor = pos;
+  if (m_wordSelectMode) {
+    const auto [ws, we] = wordBoundsAt(pos);
+    if (pos < m_wordAnchorStart) {
+      nextAnchor = m_wordAnchorEnd;
+      nextCursor = ws;
+    } else if (pos > m_wordAnchorEnd) {
+      nextAnchor = m_wordAnchorStart;
+      nextCursor = we;
+    } else {
+      nextAnchor = m_wordAnchorStart;
+      nextCursor = m_wordAnchorEnd;
+    }
+  }
+  if (nextCursor != m_cursor || nextAnchor != m_anchor) {
+    m_anchor = nextAnchor;
+    m_cursor = nextCursor;
+    m_lastEditKind = EditKind::None;
+    syncVisuals();
+    updatePrimarySelection();
+    updateInputMethod();
+    emit cursorPositionChanged();
+    return true;
+  }
+  return false;
+}
+
 void TextInputItem::syncVisuals() {
-  const QString disp = displayString();
+  const VisualMetrics vm = computeMetrics();
   if (m_textView) {
-    m_textView->setText(disp);
+    m_textView->setText(m_cachedDisp);
     m_textView->setFont(m_font);
     m_textView->setColor(m_color);
     if (hasSelection() && m_preedit.isEmpty()) {
@@ -1148,56 +1558,65 @@ void TextInputItem::syncVisuals() {
     }
   }
 
-  const qreal viewW = width();
-  const qreal viewH = height() > 0.0 ? height() : std::ceil(QFontMetricsF(m_font).height());
-  const qreal cursorX = xForPos(m_cursor + static_cast<int>(m_preedit.size()));
-  const qreal totalW = m_textView ? m_textView->implicitWidth() : 0.0;
+  const int preOffset = effectivePreeditCursor();
+  const qreal cursorX = xForPos(m_cursor + preOffset);
+  const qreal totalW = m_cachedLineW;
 
-  if (m_autoScroll && viewW > 4.0) {
-    const qreal margin = 2.0;
-    if (cursorX - m_scrollX > viewW - margin) {
-      m_scrollX = cursorX - (viewW - margin);
+  if (m_autoScroll && vm.viewW > 4.0) {
+    const qreal margin = std::max<qreal>(2.0, vm.caretW);
+    if (cursorX - m_scrollX > vm.viewW - margin) {
+      m_scrollX = cursorX - (vm.viewW - margin);
     } else if (cursorX - m_scrollX < 0.0) {
       m_scrollX = std::max<qreal>(0.0, cursorX);
     }
-    const qreal maxScroll = std::max<qreal>(0.0, totalW + 2.0 - viewW);
+    const qreal maxScroll = std::max<qreal>(0.0, totalW + margin - vm.viewW);
     m_scrollX = std::clamp<qreal>(m_scrollX, 0.0, maxScroll);
   } else {
     m_scrollX = 0.0;
   }
 
+  const qreal contentX = vm.alignOffset - m_scrollX;
   if (m_textView) {
-    m_textView->setPosition(QPointF(-m_scrollX, 0.0));
-    m_textView->setSize(QSizeF(std::max(viewW, totalW + 4.0), viewH));
+    m_textView->setPosition(QPointF(contentX, 0.0));
+    m_textView->setSize(QSizeF(std::max(vm.viewW, totalW + 4.0), vm.viewH));
   }
 
-  const QFontMetricsF fm(m_font);
-  const qreal textH = std::min(viewH, std::ceil(fm.height()) + 2.0);
-  qreal barY = 0.0;
-  if (m_vAlign == Qt::AlignVCenter) barY = (viewH - textH) * 0.5;
-  else if (m_vAlign == Qt::AlignBottom) barY = viewH - textH;
-
-  if (m_selRect) {
-    if (hasSelection() && m_preedit.isEmpty()) {
-      const qreal xA = xForPos(selStart()) - m_scrollX;
-      const qreal xB = xForPos(selEnd()) - m_scrollX;
-      const qreal sx0 = std::min(xA, xB);
-      const qreal sx1 = std::max(xA, xB);
-      m_selRect->setPosition(QPointF(sx0, barY));
-      m_selRect->setSize(QSizeF(std::max<qreal>(1.0, sx1 - sx0), textH));
-      m_selRect->setColor(m_selColor);
-      m_selRect->setVisible(true);
-    } else {
-      m_selRect->setVisible(false);
+  if (hasSelection() && m_preedit.isEmpty()) {
+    const auto ranges = computeVisualSelectionRanges(selStart(), selEnd());
+    while (m_selRects.size() < ranges.size()) {
+      auto* r = new ContinuousRect(this);
+      r->setRadius(kSelectionCornerRadius);
+      r->setColor(m_selColor);
+      r->setVisible(false);
+      r->setZ(0);
+      m_selRects.push_back(r);
+    }
+    for (std::size_t i = 0; i < ranges.size(); ++i) {
+      ContinuousRect* r = m_selRects[i];
+      if (!r) continue;
+      const qreal sx0 = ranges[i].first + contentX;
+      const qreal sx1 = ranges[i].second + contentX;
+      r->setPosition(QPointF(sx0, vm.barY));
+      r->setSize(QSizeF(std::max<qreal>(1.0, sx1 - sx0), vm.textH));
+      r->setColor(m_selColor);
+      r->setVisible(true);
+    }
+    for (std::size_t i = ranges.size(); i < m_selRects.size(); ++i) {
+      if (m_selRects[i]) m_selRects[i]->setVisible(false);
+    }
+  } else {
+    for (ContinuousRect* r : m_selRects) {
+      if (r) r->setVisible(false);
     }
   }
 
   if (m_preeditLine) {
     if (!m_preedit.isEmpty()) {
-      const qreal px0 = xForPos(m_cursor) - m_scrollX;
-      const qreal px1 = xForPos(m_cursor + static_cast<int>(m_preedit.size())) - m_scrollX;
-      m_preeditLine->setPosition(QPointF(std::min(px0, px1), barY + textH - 1.5));
-      m_preeditLine->setSize(QSizeF(std::max<qreal>(1.0, std::abs(px1 - px0)), 1.0));
+      const qreal px0 = xForPos(m_cursor) + contentX;
+      const qreal px1 = xForPos(m_cursor + static_cast<int>(m_preedit.size())) + contentX;
+      const qreal lineH = std::max<qreal>(1.0 / m_cachedDpr, snapToDpr(this, 1.0));
+      m_preeditLine->setPosition(QPointF(std::min(px0, px1), snapToDpr(this, vm.barY + vm.textH - 1.5)));
+      m_preeditLine->setSize(QSizeF(std::max<qreal>(1.0, std::abs(px1 - px0)), lineH));
       m_preeditLine->setColor(m_color);
       m_preeditLine->setVisible(true);
     } else {
@@ -1206,24 +1625,34 @@ void TextInputItem::syncVisuals() {
   }
 
   if (m_caretRect) {
-    const qreal cx = std::round(cursorX - m_scrollX);
-    m_caretRect->setPosition(QPointF(std::clamp<qreal>(cx, 0.0, std::max<qreal>(0.0, viewW - 1.5)), barY));
-    m_caretRect->setSize(QSizeF(1.5, textH));
+    const qreal cx = snapToDpr(
+        this, std::clamp<qreal>(cursorX + contentX, 0.0, std::max<qreal>(0.0, vm.viewW - vm.caretW)));
+    m_caretRect->setPosition(QPointF(cx, vm.barY));
+    m_caretRect->setSize(QSizeF(vm.caretW, vm.textH));
     m_caretRect->setColor(m_color);
-    m_caretRect->setVisible(hasActiveFocus() && m_caretOn);
+    m_caretRect->setVisible(shouldShowCaret() && m_caretOn);
   }
 }
 
 QVariant TextInputItem::inputMethodQuery(Qt::InputMethodQuery query) const {
   switch (query) {
   case Qt::ImEnabled:
-    return true;
+    return !m_readOnly;
   case Qt::ImHints:
-    return m_echoMode == Password ? QVariant(static_cast<int>(Qt::ImhSensitiveData | Qt::ImhNoAutoUppercase | Qt::ImhNoPredictiveText))
-                                  : QVariant(static_cast<int>(Qt::ImhNone));
+    return m_echoMode == Password
+               ? QVariant(static_cast<int>(Qt::ImhHiddenText | Qt::ImhSensitiveData |
+                                           Qt::ImhNoAutoUppercase | Qt::ImhNoPredictiveText))
+               : QVariant(static_cast<int>(Qt::ImhNone));
   case Qt::ImCursorRectangle: {
-    const qreal cx = xForPos(m_cursor + static_cast<int>(m_preedit.size())) - m_scrollX;
-    return QRectF(cx, 0.0, 2.0, std::max<qreal>(16.0, height()));
+    const VisualMetrics vm = computeMetrics();
+    const int preOffset = effectivePreeditCursor();
+    const qreal cx = snapToDpr(this, xForPos(m_cursor + preOffset) + vm.alignOffset - m_scrollX);
+    return QRectF(cx, vm.barY, vm.caretW, vm.textH);
+  }
+  case Qt::ImAnchorRectangle: {
+    const VisualMetrics vm = computeMetrics();
+    const qreal ax = snapToDpr(this, xForPos(m_anchor) + vm.alignOffset - m_scrollX);
+    return QRectF(ax, vm.barY, vm.caretW, vm.textH);
   }
   case Qt::ImFont:
     return m_font;
@@ -1234,7 +1663,15 @@ QVariant TextInputItem::inputMethodQuery(Qt::InputMethodQuery query) const {
   case Qt::ImSurroundingText:
     return m_echoMode == Password ? QString() : m_text;
   case Qt::ImCurrentSelection:
-    return (m_echoMode == Password || !hasSelection()) ? QString() : m_text.mid(selStart(), selEnd() - selStart());
+    return (m_echoMode == Password || !hasSelection())
+               ? QString()
+               : m_text.mid(selStart(), selEnd() - selStart());
+  case Qt::ImTextBeforeCursor:
+    return m_echoMode == Password ? QString() : m_text.left(m_cursor);
+  case Qt::ImTextAfterCursor:
+    return m_echoMode == Password ? QString() : m_text.mid(m_cursor);
+  case Qt::ImMaximumTextLength:
+    return m_maximumLength;
   default:
     return QQuickItem::inputMethodQuery(query);
   }
@@ -1242,48 +1679,99 @@ QVariant TextInputItem::inputMethodQuery(Qt::InputMethodQuery query) const {
 
 void TextInputItem::keyPressEvent(QKeyEvent* ev) {
   if (!ev) return;
+  QPointer<TextInputItem> self(this);
   const Qt::KeyboardModifiers mods = ev->modifiers();
   const bool ctrl = (mods & Qt::ControlModifier) != 0;
   const bool shift = (mods & Qt::ShiftModifier) != 0;
+  const bool alt = (mods & Qt::AltModifier) != 0;
+  const bool meta = (mods & Qt::MetaModifier) != 0;
+  const bool onlyCtrl = ctrl && !shift && !alt && !meta;
 
   if (ev->key() == Qt::Key_Return || ev->key() == Qt::Key_Enter) {
+    commitOrClearPreedit();
+    if (!self) {
+      ev->accept();
+      return;
+    }
     emit accepted();
     ev->accept();
     return;
   }
 
-  if (ctrl && ev->key() == Qt::Key_A) {
+  if (onlyCtrl && ev->key() == Qt::Key_A) {
+    commitOrClearPreedit();
+    if (!self) {
+      ev->accept();
+      return;
+    }
     selectAll();
     ev->accept();
     return;
   }
-  if (ctrl && ev->key() == Qt::Key_Z) {
+  if (ctrl && !alt && !meta && ev->key() == Qt::Key_Z) {
+    if (m_readOnly) {
+      ev->ignore();
+      return;
+    }
     if (shift) redo();
     else undo();
     ev->accept();
     return;
   }
-  if (ctrl && ev->key() == Qt::Key_Y) {
+  if (onlyCtrl && ev->key() == Qt::Key_Y) {
+    if (m_readOnly) {
+      ev->ignore();
+      return;
+    }
     redo();
     ev->accept();
     return;
   }
-  if (ctrl && ev->key() == Qt::Key_C) {
+  if ((onlyCtrl && ev->key() == Qt::Key_C) || (onlyCtrl && ev->key() == Qt::Key_Insert)) {
     copySelection();
     ev->accept();
     return;
   }
-  if (ctrl && ev->key() == Qt::Key_X) {
+  if ((onlyCtrl && ev->key() == Qt::Key_X) ||
+      (shift && !ctrl && !alt && !meta && ev->key() == Qt::Key_Delete)) {
+    if (m_readOnly) {
+      ev->ignore();
+      return;
+    }
+    commitOrClearPreedit();
+    if (!self || m_readOnly) {
+      ev->accept();
+      return;
+    }
     cutSelection();
     ev->accept();
     return;
   }
-  if (ctrl && ev->key() == Qt::Key_V) {
+  if ((onlyCtrl && ev->key() == Qt::Key_V) ||
+      (shift && !ctrl && !alt && !meta && ev->key() == Qt::Key_Insert)) {
+    if (m_readOnly) {
+      ev->ignore();
+      return;
+    }
+    commitOrClearPreedit();
+    if (!self || m_readOnly) {
+      ev->accept();
+      return;
+    }
     pasteFromClipboard(false);
     ev->accept();
     return;
   }
-  if (ctrl && ev->key() == Qt::Key_W) {
+  if (onlyCtrl && ev->key() == Qt::Key_W) {
+    if (m_readOnly) {
+      ev->ignore();
+      return;
+    }
+    commitOrClearPreedit();
+    if (!self || m_readOnly) {
+      ev->accept();
+      return;
+    }
     if (hasSelection()) {
       replaceSelection(QString(), EditKind::Replace);
     } else if (m_cursor > 0) {
@@ -1293,7 +1781,16 @@ void TextInputItem::keyPressEvent(QKeyEvent* ev) {
     ev->accept();
     return;
   }
-  if (ctrl && ev->key() == Qt::Key_U) {
+  if (onlyCtrl && ev->key() == Qt::Key_U) {
+    if (m_readOnly) {
+      ev->ignore();
+      return;
+    }
+    commitOrClearPreedit();
+    if (!self || m_readOnly) {
+      ev->accept();
+      return;
+    }
     if (m_cursor > 0) {
       m_anchor = 0;
       replaceSelection(QString(), EditKind::Replace);
@@ -1301,7 +1798,16 @@ void TextInputItem::keyPressEvent(QKeyEvent* ev) {
     ev->accept();
     return;
   }
-  if (ctrl && ev->key() == Qt::Key_K) {
+  if (onlyCtrl && ev->key() == Qt::Key_K) {
+    if (m_readOnly) {
+      ev->ignore();
+      return;
+    }
+    commitOrClearPreedit();
+    if (!self || m_readOnly) {
+      ev->accept();
+      return;
+    }
     if (m_cursor < static_cast<int>(m_text.size())) {
       m_anchor = static_cast<int>(m_text.size());
       replaceSelection(QString(), EditKind::Replace);
@@ -1312,9 +1818,22 @@ void TextInputItem::keyPressEvent(QKeyEvent* ev) {
 
   switch (ev->key()) {
   case Qt::Key_Left: {
-    const int next = (!shift && hasSelection())
-                         ? selStart()
-                         : (ctrl ? wordLeft(m_cursor) : prevCharPos(m_cursor));
+    commitOrClearPreedit();
+    if (!self) {
+      ev->accept();
+      return;
+    }
+    int next = m_cursor;
+    if (!shift && hasSelection()) {
+      next = (xForPos(m_anchor) <= xForPos(m_cursor)) ? m_anchor : m_cursor;
+    } else if (ctrl) {
+      next = wordLeft(m_cursor);
+    } else if (m_echoMode == Password) {
+      next = prevCharPos(m_cursor);
+    } else {
+      ensureLayout();
+      next = snapToValidCursorPos(m_cachedLayout->leftCursorPosition(m_cursor));
+    }
     m_cursor = next;
     if (!shift) m_anchor = m_cursor;
     finishCursorMove();
@@ -1322,9 +1841,22 @@ void TextInputItem::keyPressEvent(QKeyEvent* ev) {
     return;
   }
   case Qt::Key_Right: {
-    const int next = (!shift && hasSelection())
-                         ? selEnd()
-                         : (ctrl ? wordRight(m_cursor) : nextCharPos(m_cursor));
+    commitOrClearPreedit();
+    if (!self) {
+      ev->accept();
+      return;
+    }
+    int next = m_cursor;
+    if (!shift && hasSelection()) {
+      next = (xForPos(m_anchor) >= xForPos(m_cursor)) ? m_anchor : m_cursor;
+    } else if (ctrl) {
+      next = wordRight(m_cursor);
+    } else if (m_echoMode == Password) {
+      next = nextCharPos(m_cursor);
+    } else {
+      ensureLayout();
+      next = snapToValidCursorPos(m_cachedLayout->rightCursorPosition(m_cursor));
+    }
     m_cursor = next;
     if (!shift) m_anchor = m_cursor;
     finishCursorMove();
@@ -1332,6 +1864,11 @@ void TextInputItem::keyPressEvent(QKeyEvent* ev) {
     return;
   }
   case Qt::Key_Home: {
+    commitOrClearPreedit();
+    if (!self) {
+      ev->accept();
+      return;
+    }
     m_cursor = 0;
     if (!shift) m_anchor = 0;
     finishCursorMove();
@@ -1339,6 +1876,11 @@ void TextInputItem::keyPressEvent(QKeyEvent* ev) {
     return;
   }
   case Qt::Key_End: {
+    commitOrClearPreedit();
+    if (!self) {
+      ev->accept();
+      return;
+    }
     m_cursor = static_cast<int>(m_text.size());
     if (!shift) m_anchor = m_cursor;
     finishCursorMove();
@@ -1346,6 +1888,15 @@ void TextInputItem::keyPressEvent(QKeyEvent* ev) {
     return;
   }
   case Qt::Key_Backspace: {
+    if (m_readOnly) {
+      ev->ignore();
+      return;
+    }
+    commitOrClearPreedit();
+    if (!self || m_readOnly) {
+      ev->accept();
+      return;
+    }
     if (hasSelection()) {
       replaceSelection(QString(), EditKind::Replace);
     } else if (m_cursor > 0) {
@@ -1356,6 +1907,15 @@ void TextInputItem::keyPressEvent(QKeyEvent* ev) {
     return;
   }
   case Qt::Key_Delete: {
+    if (m_readOnly) {
+      ev->ignore();
+      return;
+    }
+    commitOrClearPreedit();
+    if (!self || m_readOnly) {
+      ev->accept();
+      return;
+    }
     if (hasSelection()) {
       replaceSelection(QString(), EditKind::Replace);
     } else if (m_cursor < static_cast<int>(m_text.size())) {
@@ -1369,20 +1929,22 @@ void TextInputItem::keyPressEvent(QKeyEvent* ev) {
     break;
   }
 
-  // Printable character insertion (UTF-32 aware: preserves emoji surrogates, ZWJ, variation selectors)
-  const QString txt = ev->text();
-  if (!ctrl && !(mods & Qt::AltModifier) && !(mods & Qt::MetaModifier) && !txt.isEmpty()) {
-    QString clean;
-    clean.reserve(txt.size());
-    for (char32_t cp : txt.toUcs4()) {
-      if (cp >= 0x20 && cp != 0x7F && QChar::category(cp) != QChar::Other_Control) {
-        clean.append(QString::fromUcs4(&cp, 1));
+  // Printable character insertion (UTF-32 aware; allows AltGr Ctrl+Alt sequences)
+  if (!m_readOnly) {
+    const QString txt = ev->text();
+    if (!txt.isEmpty() && (!ctrl || alt) && !meta) {
+      QString clean;
+      clean.reserve(txt.size());
+      for (char32_t cp : txt.toUcs4()) {
+        if (cp >= 0x20 && cp != 0x7F && QChar::category(cp) != QChar::Other_Control) {
+          clean.append(QString::fromUcs4(&cp, 1));
+        }
       }
-    }
-    if (!clean.isEmpty()) {
-      replaceSelection(clean, EditKind::Insert);
-      ev->accept();
-      return;
+      if (!clean.isEmpty()) {
+        replaceSelection(clean, EditKind::Insert);
+        ev->accept();
+        return;
+      }
     }
   }
   ev->ignore();
@@ -1390,47 +1952,129 @@ void TextInputItem::keyPressEvent(QKeyEvent* ev) {
 
 void TextInputItem::inputMethodEvent(QInputMethodEvent* ev) {
   if (!ev) return;
-  const QString commit = ev->commitString();
-  m_preedit = ev->preeditString();
+  if (m_readOnly) {
+    ev->ignore();
+    return;
+  }
+  QPointer<TextInputItem> self(this);
+  const bool hadPreedit = !m_preedit.isEmpty();
+  QString commit = ev->commitString();
+  commit.replace(QLatin1Char('\r'), QLatin1Char(' '));
+  commit.replace(QLatin1Char('\n'), QLatin1Char(' '));
+
+  const QString nextPreedit = ev->preeditString();
+
+  if (!nextPreedit.isEmpty() && hasSelection() && commit.isEmpty() && ev->replacementLength() == 0) {
+    replaceSelection(QString(), EditKind::Replace);
+    if (!self) {
+      ev->accept();
+      return;
+    }
+  }
+
+  m_preedit = nextPreedit;
+  m_preeditCursor = static_cast<int>(m_preedit.size());
+
+  bool hasSelectionAttr = false;
+  int selAttrStart = 0;
+  int selAttrLen = 0;
+  for (const QInputMethodEvent::Attribute& attr : ev->attributes()) {
+    if (attr.type == QInputMethodEvent::Cursor) {
+      m_preeditCursor = std::clamp(attr.start, 0, static_cast<int>(m_preedit.size()));
+    } else if (attr.type == QInputMethodEvent::Selection) {
+      hasSelectionAttr = true;
+      selAttrStart = attr.start;
+      selAttrLen = attr.length;
+    }
+  }
+
   if (!commit.isEmpty() || ev->replacementLength() > 0) {
     if (ev->replacementLength() > 0) {
-      const int s = std::clamp(m_cursor + ev->replacementStart(), 0, static_cast<int>(m_text.size()));
-      const int e = std::clamp(s + ev->replacementLength(), 0, static_cast<int>(m_text.size()));
+      const int len = static_cast<int>(m_text.size());
+      const int rawStart = m_cursor + ev->replacementStart();
+      const int rawEnd = rawStart + ev->replacementLength();
+      const int s = snapToValidCursorPos(std::clamp(rawStart, 0, len));
+      const int e = snapToValidCursorPos(std::clamp(rawEnd, s, len));
       m_anchor = s;
       m_cursor = e;
     }
     replaceSelection(commit, EditKind::Insert);
-  } else {
+    if (!self) {
+      ev->accept();
+      return;
+    }
+  }
+
+  if (hasSelectionAttr) {
+    const int len = static_cast<int>(m_text.size());
+    const int s = snapToValidCursorPos(std::clamp(selAttrStart, 0, len));
+    const int e = snapToValidCursorPos(std::clamp(selAttrStart + selAttrLen, 0, len));
+    m_anchor = s;
+    m_cursor = e;
+    finishCursorMove();
+    if (!self) {
+      ev->accept();
+      return;
+    }
+  } else if (commit.isEmpty() && ev->replacementLength() == 0) {
+    updateBlinkTimer();
     syncVisuals();
     updateInputMethod();
+  }
+
+  if (hadPreedit != !m_preedit.isEmpty()) {
+    emit preeditChanged();
   }
   ev->accept();
 }
 
 void TextInputItem::mousePressEvent(QMouseEvent* ev) {
   if (!ev) return;
-  if (m_focusOnPress) forceActiveFocus();
+  QPointer<TextInputItem> self(this);
+  if (m_focusOnPress) {
+    forceActiveFocus();
+    if (!self) {
+      ev->accept();
+      return;
+    }
+  }
+  commitOrClearPreedit();
+  if (!self) {
+    ev->accept();
+    return;
+  }
+
+  m_tripleClickActive = false;
+  m_wordSelectMode = false;
 
   if (ev->button() == Qt::MiddleButton) {
+    m_clickCount = 0;
     const int pos = posForX(ev->position().x());
     m_cursor = pos;
     m_anchor = pos;
+    finishCursorMove();
+    if (!self) {
+      ev->accept();
+      return;
+    }
     pasteFromClipboard(true);
     ev->accept();
     return;
   }
 
   if (ev->button() == Qt::RightButton) {
+    m_clickCount = 0;
     if (auto* win = qobject_cast<Window*>(window())) {
-      QPointer<TextInputItem> self(this);
-      const bool canCutCopy = hasSelection() && m_echoMode != Password;
-      const bool canPaste = QGuiApplication::clipboard() && !QGuiApplication::clipboard()->text().isEmpty();
+      const bool canCopy = hasSelection() && m_echoMode != Password;
+      const bool canCut = !m_readOnly && canCopy;
+      const bool canPaste =
+          !m_readOnly && QGuiApplication::clipboard() && !QGuiApplication::clipboard()->text().isEmpty();
       std::vector<MenuItem> items;
       items.push_back(MenuItem{.label = QStringLiteral("Cut"), .shortcut = QStringLiteral("Ctrl+X"),
-                               .icon = IconId::None, .enabled = canCutCopy,
+                               .icon = IconId::None, .enabled = canCut,
                                .onTriggered = [self]() { if (self) self->cutSelection(); }});
       items.push_back(MenuItem{.label = QStringLiteral("Copy"), .shortcut = QStringLiteral("Ctrl+C"),
-                               .icon = IconId::Copy, .enabled = canCutCopy,
+                               .icon = IconId::Copy, .enabled = canCopy,
                                .onTriggered = [self]() { if (self) self->copySelection(); }});
       items.push_back(MenuItem{.label = QStringLiteral("Paste"), .shortcut = QStringLiteral("Ctrl+V"),
                                .icon = IconId::None, .enabled = canPaste,
@@ -1457,16 +2101,23 @@ void TextInputItem::mousePressEvent(QMouseEvent* ev) {
   m_clickTimer.restart();
   m_lastClickPos = ev->position();
 
+  m_dragging = true;
+  m_lastDragX = ev->position().x();
+  setKeepMouseGrab(true);
+
   if (m_clickCount >= 3) {
     m_clickCount = 0;
-    selectAll();
+    if (m_selectByMouse) {
+      m_tripleClickActive = true;
+      selectAll();
+    }
     ev->accept();
     return;
   }
 
   const int pos = posForX(ev->position().x());
   m_cursor = pos;
-  if (!(ev->modifiers() & Qt::ShiftModifier)) {
+  if (!(m_selectByMouse && (ev->modifiers() & Qt::ShiftModifier))) {
     m_anchor = pos;
   }
   finishCursorMove();
@@ -1475,62 +2126,129 @@ void TextInputItem::mousePressEvent(QMouseEvent* ev) {
 
 void TextInputItem::mouseMoveEvent(QMouseEvent* ev) {
   if (!ev || !m_selectByMouse || !(ev->buttons() & Qt::LeftButton)) return;
-  const int pos = posForX(ev->position().x());
-  if (pos != m_cursor) {
-    m_cursor = pos;
-    syncVisuals();
-    updatePrimarySelection();
-    updateInputMethod();
-    emit cursorPositionChanged();
+  if (m_tripleClickActive) {
+    ev->accept();
+    return;
   }
+  m_lastDragX = ev->position().x();
+  if (m_autoScroll && (m_lastDragX < 0.0 || m_lastDragX > width())) {
+    if (m_dragScrollTimer && !m_dragScrollTimer->isActive()) {
+      m_dragScrollTimer->start();
+    }
+  } else if (m_dragScrollTimer && m_dragScrollTimer->isActive()) {
+    m_dragScrollTimer->stop();
+  }
+  updateDragSelection(m_lastDragX);
   ev->accept();
+}
+
+void TextInputItem::mouseReleaseEvent(QMouseEvent* ev) {
+  cancelDragSelection();
+  if (ev) ev->accept();
 }
 
 void TextInputItem::mouseDoubleClickEvent(QMouseEvent* ev) {
   if (!ev || ev->button() != Qt::LeftButton) return;
+  QPointer<TextInputItem> self(this);
+  if (m_focusOnPress) {
+    forceActiveFocus();
+    if (!self) {
+      ev->accept();
+      return;
+    }
+  }
+  commitOrClearPreedit();
+  if (!self) {
+    ev->accept();
+    return;
+  }
   m_clickCount = 2;
   m_clickTimer.restart();
   m_lastClickPos = ev->position();
-  const int pos = posForX(ev->position().x());
+  m_tripleClickActive = false;
+  if (!m_selectByMouse) {
+    ev->accept();
+    return;
+  }
   const int len = static_cast<int>(m_text.size());
   if (len <= 0) {
     ev->accept();
     return;
   }
-  QTextLayout tl(m_text, m_font);
-  int s = pos;
-  int e = pos;
-  if (pos < len && !m_text[pos].isSpace()) {
-    s = (pos > 0 && !m_text[pos - 1].isSpace())
-            ? tl.previousCursorPosition(pos, QTextLayout::SkipWords)
-            : pos;
-    e = tl.nextCursorPosition(pos, QTextLayout::SkipWords);
-    while (e > s && m_text[e - 1].isSpace()) --e;
-  } else {
-    while (s > 0 && m_text[s - 1].isSpace()) --s;
-    while (e < len && m_text[e].isSpace()) ++e;
+  m_dragging = true;
+  m_lastDragX = ev->position().x();
+  setKeepMouseGrab(true);
+  if (m_echoMode == Password) {
+    m_wordSelectMode = false;
+    selectAll();
+    ev->accept();
+    return;
   }
+  const int pos = posForX(ev->position().x());
+  const auto [s, e] = wordBoundsAt(pos);
+  m_wordSelectMode = true;
+  m_wordAnchorStart = s;
+  m_wordAnchorEnd = e;
   select(s, e);
   ev->accept();
 }
 
+void TextInputItem::mouseUngrabEvent() {
+  cancelDragSelection();
+}
+
 void TextInputItem::focusInEvent(QFocusEvent* ev) {
   QQuickItem::focusInEvent(ev);
-  resetCaretBlink();
+  updateBlinkTimer();
   syncVisuals();
   updateInputMethod();
 }
 
 void TextInputItem::focusOutEvent(QFocusEvent* ev) {
   QQuickItem::focusOutEvent(ev);
+  QPointer<TextInputItem> self(this);
+  commitOrClearPreedit();
+  if (!self) return;
   if (m_blinkTimer) m_blinkTimer->stop();
   m_caretOn = false;
   if (m_caretRect) m_caretRect->setVisible(false);
+  cancelDragSelection();
+  const Qt::FocusReason reason = ev ? ev->reason() : Qt::OtherFocusReason;
+  if (reason != Qt::PopupFocusReason && reason != Qt::ActiveWindowFocusReason && hasSelection()) {
+    deselect();
+  }
 }
 
 void TextInputItem::geometryChange(const QRectF& newGeo, const QRectF& oldGeo) {
   QQuickItem::geometryChange(newGeo, oldGeo);
   if (newGeo.size() != oldGeo.size()) syncVisuals();
+}
+
+void TextInputItem::itemChange(ItemChange change, const ItemChangeData& value) {
+  QQuickItem::itemChange(change, value);
+  if (change == ItemDevicePixelRatioHasChanged) {
+    m_cachedLayout.reset();
+    syncVisuals();
+  } else if (change == ItemSceneChange) {
+    if (!value.window) {
+      if (m_blinkTimer) m_blinkTimer->stop();
+      cancelDragSelection();
+      m_caretOn = false;
+      if (m_caretRect) m_caretRect->setVisible(false);
+    } else {
+      m_cachedLayout.reset();
+      syncVisuals();
+      updateBlinkTimer();
+    }
+  } else if (change == ItemVisibleHasChanged) {
+    if (!value.boolValue) {
+      cancelDragSelection();
+    }
+    updateBlinkTimer();
+  } else if (change == ItemEnabledHasChanged && !value.boolValue) {
+    if (m_blinkTimer) m_blinkTimer->stop();
+    cancelDragSelection();
+  }
 }
 
 } // namespace lerp::kit::detail

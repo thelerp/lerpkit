@@ -685,12 +685,17 @@ TextField::TextField(QQuickItem* parent)
   m_clearBtn->setVisible(false);
   m_clearBtn->setOnClick([this]() { clear(); });
 
-  connect(inp, &detail::TextInputItem::textChanged, this, [this]() {
-    const QString t = asTextInput(m_input)->text();
-    m_placeholder->setVisible(t.isEmpty());
+  auto syncPlaceholderAndClear = [this]() {
+    auto* input = asTextInput(m_input);
+    const QString t = input->text();
+    m_placeholder->setVisible(t.isEmpty() && !input->hasPreedit());
     m_clearBtn->setVisible(!t.isEmpty());
-    if (m_onTextChanged) m_onTextChanged(t);
+  };
+  connect(inp, &detail::TextInputItem::textChanged, this, [this, syncPlaceholderAndClear]() {
+    syncPlaceholderAndClear();
+    if (m_onTextChanged) m_onTextChanged(asTextInput(m_input)->text());
   });
+  connect(inp, &detail::TextInputItem::preeditChanged, this, syncPlaceholderAndClear);
   connect(inp, &detail::TextInputItem::accepted, this, [this]() {
     if (m_onAccepted) m_onAccepted();
   });
