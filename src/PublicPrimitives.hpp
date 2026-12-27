@@ -101,10 +101,21 @@ signals:
   void contentYChanged();
 
 protected:
+  bool childMouseEventFilter(QQuickItem* item, QEvent* ev) override;
   void touchEvent(QTouchEvent* ev) override;
+  void touchUngrabEvent() override;
+  void mouseMoveEvent(QMouseEvent* ev) override;
+  void mouseReleaseEvent(QMouseEvent* ev) override;
+  void mouseUngrabEvent() override;
   void geometryChange(const QRectF& newGeo, const QRectF& oldGeo) override;
+  void itemChange(ItemChange change, const ItemChangeData& value) override;
 
 private:
+  void applyContentY(qreal y);
+  void startTouchInertia(qreal maxY);
+  void resetTouchState();
+  [[nodiscard]] bool exceedsVerticalDragThreshold(QPointF curPos) const;
+  void advanceTouchDrag(qreal curY);
   void syncContentPosition();
 
   QQuickItem* m_content = nullptr;
@@ -116,8 +127,15 @@ private:
   QElapsedTimer m_wheelTimer;
   int m_wheelStreak = 0;
   int m_lastWheelDir = 0;
+  qreal m_wheelAngleAccum = 0.0;
+  qreal m_wheelPixelRemainder = 0.0;
+  bool m_gestureScrolled = false;
 
   bool m_touchActive = false;
+  bool m_touchDragging = false;
+  bool m_mouseTouchActive = false;
+  int m_touchPointId = -1;
+  QPointF m_touchPressPos;
   qreal m_touchLastY = 0.0;
   qreal m_touchVelocityY = 0.0; // dp/sec
   QElapsedTimer m_touchTimer;

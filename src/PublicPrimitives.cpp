@@ -294,8 +294,11 @@ void SmoothScrollArea::setContentHeight(qreal h) {
   m_contentH = clamped;
   if (m_content) m_content->setHeight(clamped);
   const qreal maxY = std::max<qreal>(0.0, m_contentH - height());
+  if (m_animActive && m_targetY > maxY) {
+    cancelWheelAnim();
+  }
   if (m_contentY > maxY) {
-    setContentY(maxY);
+    applyContentY(maxY);
   }
 }
 
@@ -303,6 +306,58 @@ void SmoothScrollArea::cancelWheelAnim() {
   stopTaggedAnim(this, "flick_wheel");
   m_animActive = false;
   m_targetY = m_contentY;
+}
+
+void SmoothScrollArea::resetTouchState() {
+  setKeepTouchGrab(false);
+  setKeepMouseGrab(false);
+  m_touchActive = false;
+  m_touchDragging = false;
+  m_mouseTouchActive = false;
+  m_touchPointId = -1;
+  m_touchVelocityY = 0.0;
+}
+
+bool SmoothScrollArea::exceedsVerticalDragThreshold(QPointF curPos) const {
+  const qreal dy = curPos.y() - m_touchPressPos.y();
+  const qreal dx = curPos.x() - m_touchPressPos.x();
+  return std::abs(dy) > dragThresholdPx() && std::abs(dy) >= std::abs(dx);
+}
+
+void SmoothScrollArea::advanceTouchDrag(qreal curY) {
+  const qreal deltaY = m_touchLastY - curY;
+  const qint64 dtMs = std::max<qint64>(1, m_touchTimer.restart());
+  m_touchLastY = curY;
+  const qreal instVel = (deltaY * 1000.0) / static_cast<qreal>(dtMs);
+  m_touchVelocityY = m_touchVelocityY * 0.4 + instVel * 0.6;
+  applyContentY(m_contentY + deltaY);
+}
+
+void SmoothScrollArea::startTouchInertia(qreal maxY) {
+  if (std::abs(m_touchVelocityY) <= 60.0) return;
+  constexpr qreal kDecel = 1800.0; // dp/s^2
+  const qreal v = std::clamp<qreal>(m_touchVelocityY, -4500.0, 4500.0);
+  const qreal vAbs = std::abs(v);
+  const qreal dist = (v * vAbs) / (2.0 * kDecel);
+  const qreal target = std::clamp<qreal>(m_contentY + dist, 0.0, maxY);
+  const qreal clampedDist = std::abs(target - m_contentY);
+  if (clampedDist <= 1.0) return;
+
+  const qreal disc = std::max<qreal>(0.0, vAbs * vAbs - 2.0 * kDecel * clampedDist);
+  const qreal tSec = (vAbs - std::sqrt(disc)) / kDecel;
+  const int durMs = std::clamp(static_cast<int>(std::round(tSec * 1000.0)), 32, 680);
+
+  m_targetY = target;
+  m_animActive = true;
+  QPointer<SmoothScrollArea> self(this);
+  animateScalar(
+      this, "flick_wheel", m_contentY, target, durMs, QEasingCurve::OutQuad,
+      [self](qreal y) {
+        if (auto* s = self.data()) s->applyContentY(y);
+      },
+      [self]() {
+        if (auto* s = self.data()) s->m_animActive = false;
+      });
 }
 
 void SmoothScrollArea::wheelEvent(QWheelEvent* ev) {
@@ -313,6 +368,8 @@ void SmoothScrollArea::wheelEvent(QWheelEvent* ev) {
   }
   const qreal maxY = std::max<qreal>(0.0, m_contentH - height());
   if (maxY <= 0.5) {
+    m_gestureScrolled = false;
+    m_wheelPixelRemainder = 0.0;
     ev->ignore();
     return;
   }
@@ -320,16 +377,60 @@ void SmoothScrollArea::wheelEvent(QWheelEvent* ev) {
   const bool isTouchpad =
       (ev->deviceType() == QInputDevice::DeviceType::TouchPad) ||
       (ev->phase() != Qt::NoScrollPhase);
-  if (isTouchpad && !ev->pixelDelta().isNull() && ev->pixelDelta().y() != 0) {
+  if (isTouchpad) {
+    const Qt::ScrollPhase phase = ev->phase();
+    if (phase == Qt::ScrollBegin) {
+      cancelWheelAnim();
+      m_wheelPixelRemainder = 0.0;
+      m_gestureScrolled = false;
+    } else if (phase == Qt::ScrollEnd) {
+      m_wheelPixelRemainder = 0.0;
+      const bool wasMine = m_gestureScrolled;
+      m_gestureScrolled = false;
+      if (wasMine) ev->accept();
+      else ev->ignore();
+      return;
+    }
+
+    qreal rawDelta = static_cast<qreal>(ev->pixelDelta().y());
+    if (ev->pixelDelta().isNull() && ev->angleDelta().y() != 0) {
+      rawDelta = (static_cast<qreal>(ev->angleDelta().y()) / 120.0) * 60.0;
+    }
+    if (rawDelta == 0.0) {
+      if ((phase == Qt::ScrollMomentum || phase == Qt::ScrollUpdate) && m_gestureScrolled) {
+        ev->accept();
+      } else {
+        ev->ignore();
+      }
+      return;
+    }
+
     cancelWheelAnim();
-    const qreal nextY = std::clamp<qreal>(
-        m_contentY - static_cast<qreal>(ev->pixelDelta().y()) * 2.6, 0.0, maxY);
-    if (std::abs(nextY - m_contentY) < 0.05) {
+    const qreal dpr = itemDpr(this);
+    const qreal totalDelta = rawDelta + m_wheelPixelRemainder;
+    const qreal step = std::trunc(totalDelta * dpr) / dpr;
+    m_wheelPixelRemainder = totalDelta - step;
+
+    if (step == 0.0) {
+      if (m_gestureScrolled) ev->accept();
+      else ev->ignore();
+      return;
+    }
+
+    const qreal nextY = std::clamp<qreal>(m_contentY - step, 0.0, maxY);
+    if (std::abs(nextY - m_contentY) < 1e-4) {
+      m_wheelPixelRemainder = 0.0;
+      if (phase == Qt::ScrollMomentum && m_gestureScrolled) {
+        ev->accept();
+        return;
+      }
       ev->ignore();
       return;
     }
+
+    m_gestureScrolled = true;
     m_targetY = nextY;
-    setContentY(nextY);
+    applyContentY(nextY);
     ev->accept();
     return;
   }
@@ -338,22 +439,30 @@ void SmoothScrollArea::wheelEvent(QWheelEvent* ev) {
   if (dy == 0.0 && !ev->pixelDelta().isNull()) {
     dy = static_cast<qreal>(ev->pixelDelta().y()) * 8.0;
   }
-  if (dy == 0.0) {
+  if (!std::isfinite(dy) || dy == 0.0) {
     ev->ignore();
     return;
   }
 
   const int dir = (dy > 0.0) ? 1 : -1;
-  if (m_wheelTimer.isValid() && m_wheelTimer.elapsed() < 155 && dir == m_lastWheelDir) {
-    m_wheelStreak = std::min(m_wheelStreak + 1, 6);
-  } else {
+  const bool continuing =
+      m_wheelTimer.isValid() && m_wheelTimer.elapsed() < 155 && dir == m_lastWheelDir;
+  if (!continuing) {
     m_wheelStreak = 0;
+    m_wheelAngleAccum = 0.0;
+  } else {
+    m_wheelAngleAccum += std::abs(dy);
+    if (m_wheelAngleAccum >= 120.0) {
+      const int ticks = static_cast<int>(m_wheelAngleAccum / 120.0);
+      m_wheelAngleAccum -= static_cast<qreal>(ticks) * 120.0;
+      m_wheelStreak = std::min(m_wheelStreak + ticks, 6);
+    }
   }
   m_lastWheelDir = dir;
   m_wheelTimer.restart();
 
   const qreal accel = 1.0 + static_cast<qreal>(m_wheelStreak) * 0.22;
-  const qreal step = -(dy / 120.0) * 360.0 * accel;
+  const qreal step = -(dy / 120.0) * 115.0 * accel;
   const qreal baseY = m_animActive ? m_targetY : m_contentY;
   const qreal nextTarget = std::clamp<qreal>(baseY + step, 0.0, maxY);
   if (std::abs(nextTarget - m_contentY) < 0.5) {
@@ -367,7 +476,7 @@ void SmoothScrollArea::wheelEvent(QWheelEvent* ev) {
   animateScalar(
       this, "flick_wheel", m_contentY, nextTarget, 78, QEasingCurve::OutCubic,
       [self](qreal y) {
-        if (auto* s = self.data()) s->setContentY(y);
+        if (auto* s = self.data()) s->applyContentY(y);
       },
       [self]() {
         if (auto* s = self.data()) s->m_animActive = false;
@@ -375,69 +484,289 @@ void SmoothScrollArea::wheelEvent(QWheelEvent* ev) {
   ev->accept();
 }
 
+bool SmoothScrollArea::childMouseEventFilter(QQuickItem* item, QEvent* ev) {
+  if (!item || !ev || item == this || !isEnabled() || !isVisible()) return false;
+  const qreal maxY = std::max<qreal>(0.0, m_contentH - height());
+
+  switch (ev->type()) {
+  case QEvent::TouchBegin: {
+    if (maxY <= 0.5) return false;
+    auto* te = static_cast<QTouchEvent*>(ev);
+    if (!m_touchDragging && !te->points().isEmpty()) {
+      const auto& pt = te->points().first();
+      m_touchActive = true;
+      m_touchDragging = false;
+      m_mouseTouchActive = false;
+      m_touchPointId = pt.id();
+      m_touchPressPos = mapFromScene(pt.scenePosition());
+      m_touchLastY = m_touchPressPos.y();
+      m_touchVelocityY = 0.0;
+      m_touchTimer.restart();
+    }
+    return false;
+  }
+  case QEvent::TouchUpdate: {
+    auto* te = static_cast<QTouchEvent*>(ev);
+    if (!m_touchActive || m_touchPointId < 0) return false;
+    const QEventPoint* found = nullptr;
+    for (const auto& p : te->points()) {
+      if (p.id() == m_touchPointId) {
+        found = &p;
+        break;
+      }
+    }
+    if (!found) return false;
+
+    if (found->state() == QEventPoint::Released) {
+      const bool wasDragging = m_touchDragging;
+      if (wasDragging && maxY > 0.5) {
+        startTouchInertia(maxY);
+      }
+      resetTouchState();
+      if (wasDragging) {
+        te->accept();
+        return true;
+      }
+      return false;
+    }
+
+    if (maxY <= 0.5) return false;
+
+    const QPointF localPos = mapFromScene(found->scenePosition());
+    if (!m_touchDragging) {
+      if (item->keepMouseGrab() || item->keepTouchGrab()) return false;
+      if (!exceedsVerticalDragThreshold(localPos)) {
+        return false;
+      }
+      cancelWheelAnim();
+      m_touchDragging = true;
+      m_touchLastY = localPos.y();
+      m_touchVelocityY = 0.0;
+      m_touchTimer.restart();
+      grabTouchPoints({m_touchPointId});
+      setKeepTouchGrab(true);
+      te->accept();
+      return true;
+    }
+
+    advanceTouchDrag(localPos.y());
+    te->accept();
+    return true;
+  }
+  case QEvent::TouchEnd:
+  case QEvent::TouchCancel: {
+    auto* te = static_cast<QTouchEvent*>(ev);
+    if (!m_touchActive) return false;
+    const bool wasDragging = m_touchDragging;
+    if (wasDragging && maxY > 0.5 && ev->type() == QEvent::TouchEnd) {
+      startTouchInertia(maxY);
+    }
+    resetTouchState();
+    if (wasDragging) {
+      te->accept();
+      return true;
+    }
+    return false;
+  }
+  case QEvent::MouseButtonPress: {
+    if (maxY <= 0.5 || m_touchDragging) return false;
+    auto* me = static_cast<QMouseEvent*>(ev);
+    if (isTouchSynthesizedMouse(me) && me->button() == Qt::LeftButton) {
+      m_mouseTouchActive = true;
+      m_touchActive = false;
+      m_touchDragging = false;
+      m_touchPointId = -1;
+      m_touchPressPos = mapFromScene(me->scenePosition());
+      m_touchLastY = m_touchPressPos.y();
+      m_touchVelocityY = 0.0;
+      m_touchTimer.restart();
+    }
+    return false;
+  }
+  case QEvent::MouseMove: {
+    if (maxY <= 0.5) return false;
+    auto* me = static_cast<QMouseEvent*>(ev);
+    if (!m_mouseTouchActive || !isTouchSynthesizedMouse(me)) return false;
+    const QPointF localPos = mapFromScene(me->scenePosition());
+    if (!m_touchDragging) {
+      if (item->keepMouseGrab() || item->keepTouchGrab()) return false;
+      if (!exceedsVerticalDragThreshold(localPos)) {
+        return false;
+      }
+      cancelWheelAnim();
+      m_touchDragging = true;
+      m_touchLastY = localPos.y();
+      m_touchVelocityY = 0.0;
+      m_touchTimer.restart();
+      grabMouse();
+      setKeepMouseGrab(true);
+      me->accept();
+      return true;
+    }
+    advanceTouchDrag(localPos.y());
+    me->accept();
+    return true;
+  }
+  case QEvent::MouseButtonRelease: {
+    auto* me = static_cast<QMouseEvent*>(ev);
+    if (!m_mouseTouchActive || !isTouchSynthesizedMouse(me)) return false;
+    const bool wasDragging = m_touchDragging;
+    if (wasDragging && maxY > 0.5) {
+      startTouchInertia(maxY);
+    }
+    resetTouchState();
+    if (wasDragging) {
+      me->accept();
+      return true;
+    }
+    return false;
+  }
+  default:
+    return false;
+  }
+}
+
 void SmoothScrollArea::touchEvent(QTouchEvent* ev) {
   if (!ev) return;
   const qreal maxY = std::max<qreal>(0.0, m_contentH - height());
-  if (maxY <= 0.5 || ev->points().isEmpty()) {
+
+  if (ev->type() == QEvent::TouchEnd || ev->type() == QEvent::TouchCancel) {
+    if (m_touchActive) {
+      const bool wasDragging = m_touchDragging;
+      if (wasDragging && maxY > 0.5 && ev->type() == QEvent::TouchEnd) {
+        startTouchInertia(maxY);
+      }
+      resetTouchState();
+      ev->accept();
+      return;
+    }
     ev->ignore();
     return;
   }
-  const auto& pt = ev->points().first();
+
+  if (ev->points().isEmpty()) {
+    ev->ignore();
+    return;
+  }
+
+  if (ev->type() == QEvent::TouchUpdate && m_touchActive) {
+    const QEventPoint* found = nullptr;
+    for (const auto& p : ev->points()) {
+      if (p.id() == m_touchPointId) {
+        found = &p;
+        break;
+      }
+    }
+    if (!found) {
+      ev->ignore();
+      return;
+    }
+    if (found->state() == QEventPoint::Released) {
+      const bool wasDragging = m_touchDragging;
+      if (wasDragging && maxY > 0.5) startTouchInertia(maxY);
+      resetTouchState();
+      ev->accept();
+      return;
+    }
+
+    if (maxY <= 0.5) {
+      ev->ignore();
+      return;
+    }
+
+    const QPointF curPos = found->position();
+    if (!m_touchDragging) {
+      if (!exceedsVerticalDragThreshold(curPos)) {
+        ev->accept();
+        return;
+      }
+      m_touchDragging = true;
+      setKeepTouchGrab(true);
+      m_touchLastY = curPos.y();
+      m_touchVelocityY = 0.0;
+      m_touchTimer.restart();
+    }
+
+    advanceTouchDrag(curPos.y());
+    ev->accept();
+    return;
+  }
+
+  if (maxY <= 0.5) {
+    ev->ignore();
+    return;
+  }
+
   if (ev->type() == QEvent::TouchBegin) {
     cancelWheelAnim();
+    const auto& pt = ev->points().first();
     m_touchActive = true;
+    m_touchDragging = false;
+    m_mouseTouchActive = false;
+    m_touchPointId = pt.id();
+    m_touchPressPos = pt.position();
     m_touchLastY = pt.position().y();
     m_touchVelocityY = 0.0;
     m_touchTimer.restart();
     ev->accept();
     return;
   }
-  if (ev->type() == QEvent::TouchUpdate && m_touchActive) {
-    const qreal curY = pt.position().y();
-    const qreal deltaY = m_touchLastY - curY;
-    const qint64 dtMs = std::max<qint64>(1, m_touchTimer.restart());
-    m_touchLastY = curY;
-    const qreal instVel = (deltaY * 1000.0) / static_cast<qreal>(dtMs);
-    m_touchVelocityY = m_touchVelocityY * 0.4 + instVel * 0.6;
-    setContentY(m_contentY + deltaY);
-    ev->accept();
-    return;
-  }
-  if ((ev->type() == QEvent::TouchEnd || ev->type() == QEvent::TouchCancel) && m_touchActive) {
-    m_touchActive = false;
-    if (std::abs(m_touchVelocityY) > 60.0) {
-      constexpr qreal kDecel = 1800.0; // dp/s^2
-      const qreal v = std::clamp<qreal>(m_touchVelocityY, -4500.0, 4500.0);
-      const qreal dist = (v * std::abs(v)) / (2.0 * kDecel);
-      const qreal target = std::clamp<qreal>(m_contentY + dist, 0.0, maxY);
-      const int durMs = std::clamp(static_cast<int>((std::abs(v) / kDecel) * 1000.0), 120, 680);
-      if (std::abs(target - m_contentY) > 1.0) {
-        m_targetY = target;
-        m_animActive = true;
-        QPointer<SmoothScrollArea> self(this);
-        animateScalar(
-            this, "flick_wheel", m_contentY, target, durMs, QEasingCurve::OutCubic,
-            [self](qreal y) {
-              if (auto* s = self.data()) s->setContentY(y);
-            },
-            [self]() {
-              if (auto* s = self.data()) s->m_animActive = false;
-            });
-      }
-    }
-    ev->accept();
-    return;
-  }
+
   ev->ignore();
+}
+
+void SmoothScrollArea::touchUngrabEvent() {
+  resetTouchState();
+}
+
+void SmoothScrollArea::mouseMoveEvent(QMouseEvent* ev) {
+  if (!ev || !m_mouseTouchActive || !m_touchDragging) {
+    if (ev) ev->ignore();
+    return;
+  }
+  advanceTouchDrag(ev->position().y());
+  ev->accept();
+}
+
+void SmoothScrollArea::mouseReleaseEvent(QMouseEvent* ev) {
+  if (!ev || !m_mouseTouchActive) {
+    if (ev) ev->ignore();
+    return;
+  }
+  const qreal maxY = std::max<qreal>(0.0, m_contentH - height());
+  if (m_touchDragging && maxY > 0.5) {
+    startTouchInertia(maxY);
+  }
+  resetTouchState();
+  ev->accept();
+}
+
+void SmoothScrollArea::mouseUngrabEvent() {
+  resetTouchState();
 }
 
 void SmoothScrollArea::geometryChange(const QRectF& newGeo, const QRectF& oldGeo) {
   QQuickItem::geometryChange(newGeo, oldGeo);
   if (!qFuzzyCompare(newGeo.height(), oldGeo.height())) {
     const qreal maxY = std::max<qreal>(0.0, m_contentH - newGeo.height());
-    if (m_contentY > maxY) {
-      setContentY(maxY);
+    if (m_animActive && m_targetY > maxY) {
+      cancelWheelAnim();
     }
+    if (m_contentY > maxY) {
+      applyContentY(maxY);
+    }
+  }
+}
+
+void SmoothScrollArea::itemChange(ItemChange change, const ItemChangeData& value) {
+  QQuickItem::itemChange(change, value);
+  if (change == ItemDevicePixelRatioHasChanged) {
+    syncContentPosition();
+  } else if ((change == ItemSceneChange && !value.window) ||
+             ((change == ItemVisibleHasChanged || change == ItemEnabledHasChanged) &&
+              !value.boolValue)) {
+    cancelWheelAnim();
+    resetTouchState();
   }
 }
 
@@ -447,8 +776,22 @@ void SmoothScrollArea::syncContentPosition() {
 }
 
 namespace {
+
 constexpr std::size_t kMaxUndoEntries = 64;
+constexpr qreal kSelectionCornerRadius = 3.0;
+
+[[nodiscard]] int classifyCharAt(const QString& text, int idx) {
+  if (idx < 0 || idx >= text.size()) return 0;
+  char32_t cp = text[idx].unicode();
+  if (text[idx].isHighSurrogate() && idx + 1 < text.size() && text[idx + 1].isLowSurrogate()) {
+    cp = QChar::surrogateToUcs4(text[idx], text[idx + 1]);
+  }
+  if (QChar::isSpace(cp)) return 0;
+  if (QChar::isLetterOrNumber(cp) || cp == U'_') return 1;
+  return 2;
 }
+
+} // namespace
 
 TextInputItem::TextInputItem(QQuickItem* parent)
     : QQuickItem(parent) {
