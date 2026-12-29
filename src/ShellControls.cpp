@@ -16,6 +16,8 @@
 #include <QSGImageNode>
 #include <QSGTexture>
 #include <QScreen>
+#include <QSurfaceFormat>
+#include <QTimer>
 #include <QWheelEvent>
 
 #include <algorithm>
@@ -160,8 +162,11 @@ QSGNode* ImageItem::updatePaintNode(QSGNode* root, UpdatePaintNodeData*) {
   return root;
 }
 
-DismissLayer::DismissLayer(QWindow* parent) : QQuickWindow(parent) {
-  setColor(Qt::transparent);
+DismissLayer::DismissLayer(QWindow* parent) : QWindow(parent) {
+  setSurfaceType(QSurface::RasterSurface);
+  QSurfaceFormat fmt = format();
+  fmt.setAlphaBufferSize(8);
+  setFormat(fmt);
   setFlags(Qt::FramelessWindowHint);
 }
 
@@ -183,6 +188,28 @@ void DismissLayer::dismissClose() {
     hide();
     scheduleMemoryTrim(1500);
   }
+  if (handle()) {
+    QPointer<DismissLayer> self(this);
+    QTimer::singleShot(0, this, [self]() {
+      if (self && !self->isVisible() && self->handle()) {
+        self->destroy();
+      }
+    });
+  }
+}
+
+void DismissLayer::exposeEvent(QExposeEvent* ev) {
+  QWindow::exposeEvent(ev);
+  if (isExposed()) {
+    (void)commitTransparentShmSurface(this);
+  }
+}
+
+void DismissLayer::resizeEvent(QResizeEvent* ev) {
+  QWindow::resizeEvent(ev);
+  if (isExposed()) {
+    (void)commitTransparentShmSurface(this);
+  }
 }
 
 void DismissLayer::mousePressEvent(QMouseEvent* ev) {
@@ -197,7 +224,7 @@ void DismissLayer::keyPressEvent(QKeyEvent* ev) {
     emit clickedOutside();
     return;
   }
-  QQuickWindow::keyPressEvent(ev);
+  QWindow::keyPressEvent(ev);
 }
 
 InteractiveArea::InteractiveArea(Item* parent) : QQuickItem(parent) {
@@ -276,6 +303,14 @@ void LayerWindow::clearInputMaskRegion() {
 
 void LayerWindow::hideAndTrim(int delayMs) {
   if (isVisible()) hide();
+  if (handle()) {
+    QPointer<LayerWindow> self(this);
+    QTimer::singleShot(0, this, [self]() {
+      if (self && !self->isVisible() && self->handle()) {
+        self->destroy();
+      }
+    });
+  }
   scheduleMemoryTrim(delayMs);
 }
 

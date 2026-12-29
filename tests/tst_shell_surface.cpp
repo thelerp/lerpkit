@@ -206,12 +206,14 @@ void testLayerWindows() {
   assert(!window.isVisible());
 
   DismissLayer dismiss;
+  assert(dismiss.surfaceType() == QSurface::RasterSurface);
   int outside = 0;
   QObject::connect(&dismiss, &DismissLayer::clickedOutside, [&] { ++outside; });
   dismiss.openOn(window.screen());
   QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
   QCoreApplication::sendEvent(&dismiss, &escape);
   assert(outside == 1 && !dismiss.isVisible());
+  assert(!commitTransparentShmSurface(&dismiss));
 
   struct TestOverlay final : OverlayWindow {
     TestOverlay() : OverlayWindow(false) {

@@ -332,6 +332,7 @@ bool SharedRhiRenderLoop::eventFilter(QObject* watched, QEvent* event) {
           it->second->updatePending = false;
           it->second->swapchainOutOfDate = false;
           it->second->swapchainJustBecameRenderable = false;
+          it->second->preparedForRhi = false;
         }
         releaseSwapchain(w);
       }

@@ -46,7 +46,8 @@ private:
 };
 
 // Transparent outside-click catcher on a separate compositor layer.
-class DismissLayer final : public QQuickWindow {
+// Backed by a 1x1 transparent wl_shm buffer + wp_viewporter (zero GPU/VRAM).
+class DismissLayer final : public QWindow {
   Q_OBJECT
 public:
   explicit DismissLayer(QWindow* parent = nullptr);
@@ -58,6 +59,8 @@ signals:
   void clickedOutside();
 
 protected:
+  void exposeEvent(QExposeEvent* ev) override;
+  void resizeEvent(QResizeEvent* ev) override;
   void mousePressEvent(QMouseEvent* ev) override;
   void keyPressEvent(QKeyEvent* ev) override;
 };
