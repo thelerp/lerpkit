@@ -17,6 +17,7 @@
 #include <QTextLayout>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -117,9 +118,8 @@ QString prepareLayoutString(const QString& text) {
 
 class GlyphAtlasCache {
 public:
-  explicit GlyphAtlasCache(QQuickWindow* win)
-      : m_window(win)
-      , m_atlasSize(kInitialAtlasSize) {
+  GlyphAtlasCache()
+      : m_atlasSize(kInitialAtlasSize) {
     m_shelfX = 4;
     m_shelfY = 1;
     m_shelfH = 4;
@@ -129,6 +129,11 @@ public:
     m_pendingUploads.clear();
     m_retired.clear();
     m_texture.reset();
+  }
+
+  void trimRetired() {
+    m_retired.clear();
+    m_readyToTrimRetired->store(false, std::memory_order_release);
   }
 
   std::uint64_t generation() const noexcept { return m_generation; }
@@ -318,35 +323,26 @@ public:
   }
 
   QSGTexture* syncGpuTexture(QRhi* rhi, QRhiResourceUpdateBatch* batch) {
-    if (!m_window) return m_texture.get();
-    auto ensureFallback = [&]() {
-      if (!m_texture) {
-        QImage fallbackImg(1, 1, QImage::Format_RGBA8888_Premultiplied);
-        fallbackImg.fill(Qt::transparent);
-        m_texture.reset(
-            m_window->createTextureFromImage(fallbackImg, QQuickWindow::TextureHasAlphaChannel));
-        if (m_texture && rhi && batch) {
-          m_texture->commitTextureOperations(rhi, batch);
-        }
-      }
-      m_needsRecreate = true;
-    };
     if (!rhi || !batch) {
-      if (!m_texture) ensureFallback();
       return m_texture.get();
+    }
+    if (!m_retired.empty() && !m_needsRecreate &&
+        m_readyToTrimRetired->exchange(false, std::memory_order_acq_rel)) {
+      m_retired.clear();
     }
     if (!m_texture || m_needsRecreate) {
       std::unique_ptr<QSGTexture> fresh(
-          runtime::createRhiAtlasTexture(m_window, rhi, batch, m_atlasSize));
+          runtime::createRhiAtlasTexture(rhi, batch, m_atlasSize));
       if (!fresh) {
-        ensureFallback();
+        m_needsRecreate = true;
         return m_texture.get();
       }
       if (m_texture) {
+        // Keep only the immediately previous texture alive until the next frame
+        // after notifyClientsAtlasReset() re-emits UVs for the new generation.
+        m_retired.clear();
         m_retired.push_back(std::move(m_texture));
-        while (m_retired.size() > 3) {
-          m_retired.erase(m_retired.begin());
-        }
+        m_readyToTrimRetired->store(false, std::memory_order_release);
       }
       m_texture = std::move(fresh);
       m_needsRecreate = false;
@@ -363,17 +359,22 @@ public:
 
 private:
   void notifyClientsAtlasReset() {
-    if (!m_window) return;
+    QCoreApplication* app = QCoreApplication::instance();
+    if (!app) {
+      m_readyToTrimRetired->store(true, std::memory_order_release);
+      return;
+    }
     // Queue updates safely on the GUI thread so every TextItem re-emits UVs for the new atlas generation.
     std::vector<QPointer<TextItem>> copy = m_clients;
-    QMetaObject::invokeMethod(m_window, [copy = std::move(copy)]() {
+    std::shared_ptr<std::atomic<bool>> trimFlag = m_readyToTrimRetired;
+    QMetaObject::invokeMethod(app, [copy = std::move(copy), trimFlag = std::move(trimFlag)]() {
       for (const auto& item : copy) {
         if (item) item->update();
       }
+      trimFlag->store(true, std::memory_order_release);
     }, Qt::QueuedConnection);
   }
 
-  QPointer<QQuickWindow> m_window;
   int m_atlasSize = kInitialAtlasSize;
   std::unique_ptr<QSGTexture> m_texture;
   std::vector<std::unique_ptr<QSGTexture>> m_retired;
@@ -384,46 +385,60 @@ private:
   int m_shelfY = 0;
   int m_shelfH = 0;
   std::uint64_t m_generation = 1;
+  std::shared_ptr<std::atomic<bool>> m_readyToTrimRetired = std::make_shared<std::atomic<bool>>(false);
   bool m_needsRecreate = true;
 };
 
 GlyphAtlasCache* atlasForWindow(QQuickWindow* win) {
   if (!win) return nullptr;
+  QObject* rcObj = runtime::renderContextObjectForWindow(win);
+  QObject* const key = rcObj ? rcObj : static_cast<QObject*>(win);
+
   static std::mutex s_mu;
-  static std::unordered_map<QQuickWindow*, GlyphAtlasCache*> s_caches;
+  static std::unordered_map<QObject*, GlyphAtlasCache*> s_caches;
   {
     std::lock_guard<std::mutex> lk(s_mu);
-    if (auto it = s_caches.find(win); it != s_caches.end()) {
+    if (auto it = s_caches.find(key); it != s_caches.end()) {
       return it->second;
     }
   }
-  auto* cache = new GlyphAtlasCache(win);
+  auto* cache = new GlyphAtlasCache();
   {
     std::lock_guard<std::mutex> lk(s_mu);
-    s_caches[win] = cache;
+    s_caches[key] = cache;
   }
-  auto conns = std::make_shared<std::pair<QMetaObject::Connection, QMetaObject::Connection>>();
-  auto releaseAtlas = [win, cache, conns]() {
-    QQuickWindow* const targetWin = win;
-    GlyphAtlasCache* const targetCache = cache;
-    const auto localConns = conns;
-    QObject::disconnect(localConns->first);
-    QObject::disconnect(localConns->second);
+
+  auto hooks = std::make_shared<runtime::RenderContextAtlasHooks>();
+  auto releaseAtlas = [key, cache, hooks]() {
+    QObject::disconnect(hooks->invalidatedConn);
+    QObject::disconnect(hooks->trimConn);
+    QObject::disconnect(hooks->destroyedConn);
     GlyphAtlasCache* dead = nullptr;
     {
       std::lock_guard<std::mutex> lk(s_mu);
-      if (auto it = s_caches.find(targetWin); it != s_caches.end() && it->second == targetCache) {
+      if (auto it = s_caches.find(key); it != s_caches.end() && it->second == cache) {
         dead = it->second;
         s_caches.erase(it);
       }
     }
     delete dead;
   };
-  conns->first = QObject::connect(
-      win, &QQuickWindow::sceneGraphInvalidated, win, releaseAtlas,
-      static_cast<Qt::ConnectionType>(Qt::DirectConnection | Qt::SingleShotConnection));
-  conns->second = QObject::connect(
-      win, &QObject::destroyed, win, releaseAtlas, Qt::SingleShotConnection);
+
+  if (rcObj) {
+    auto trimAtlas = [key, cache]() {
+      std::lock_guard<std::mutex> lk(s_mu);
+      if (auto it = s_caches.find(key); it != s_caches.end() && it->second == cache) {
+        cache->trimRetired();
+      }
+    };
+    *hooks = runtime::connectRenderContextAtlasHooks(rcObj, std::move(releaseAtlas), std::move(trimAtlas));
+  } else {
+    hooks->invalidatedConn = QObject::connect(
+        win, &QQuickWindow::sceneGraphInvalidated, win, releaseAtlas,
+        static_cast<Qt::ConnectionType>(Qt::DirectConnection | Qt::SingleShotConnection));
+    hooks->destroyedConn = QObject::connect(
+        win, &QObject::destroyed, win, std::move(releaseAtlas), Qt::SingleShotConnection);
+  }
   return cache;
 }
 

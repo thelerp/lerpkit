@@ -2,11 +2,14 @@
 
 #include <QColor>
 #include <QImage>
+#include <QMetaObject>
 #include <QRawFont>
 #include <QtGlobal>
 
 #include <cstddef>
+#include <functional>
 
+class QObject;
 class QQuickWindow;
 class QRhi;
 class QRhiResourceUpdateBatch;
@@ -30,8 +33,24 @@ struct AtlasSubRectUpload {
   QImage image; // QImage::Format_RGBA8888_Premultiplied
 };
 
+struct RenderContextAtlasHooks {
+  QMetaObject::Connection invalidatedConn;
+  QMetaObject::Connection trimConn;
+  QMetaObject::Connection destroyedConn;
+};
+
 [[nodiscard]] bool isColorGlyph(const QRawFont& rawFont) noexcept;
 [[nodiscard]] bool rhiSupportsDualSourceBlending(QRhi* rhi) noexcept;
+
+// Returns the QSGRenderContext (as QObject*) owning GPU resources for `window`.
+// Under SharedRhiRenderLoop all windows share a single QSGRenderContext.
+[[nodiscard]] QObject* renderContextObjectForWindow(QQuickWindow* window) noexcept;
+
+// Connects direct cleanup/trim hooks on a QSGRenderContext returned by renderContextObjectForWindow().
+[[nodiscard]] RenderContextAtlasHooks connectRenderContextAtlasHooks(
+    QObject* renderContextObj,
+    std::function<void()> onInvalidated,
+    std::function<void()> onTrim);
 
 [[nodiscard]] SubpixelGlyphBitmap rasterizeSubpixelGlyph(const QRawFont& rawFont,
                                                          quint32 glyphId,
@@ -40,9 +59,8 @@ struct AtlasSubRectUpload {
                                                          bool allowLcd = false);
 
 // Allocates a persistent RGBA8 QRhiTexture (size x size), clears it to transparent once on `batch`,
-// and wraps it in an owning QSGTexture via QQuickWindow::createTextureFromRhiTexture.
-[[nodiscard]] QSGTexture* createRhiAtlasTexture(QQuickWindow* window,
-                                                QRhi* rhi,
+// and wraps it in an owning QSGTexture.
+[[nodiscard]] QSGTexture* createRhiAtlasTexture(QRhi* rhi,
                                                 QRhiResourceUpdateBatch* batch,
                                                 int size);
 

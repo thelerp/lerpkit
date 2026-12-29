@@ -9,6 +9,9 @@
 
 #include <QtGui/private/qfontengine_p.h>
 #include <QtGui/private/qrawfont_p.h>
+#include <QtQuick/private/qquickwindow_p.h>
+#include <QtQuick/private/qsgcontext_p.h>
+#include <QtQuick/private/qsgplaintexture_p.h>
 #if defined(LERPKIT_HAS_FREETYPE_ENGINE)
 #include <QtGui/private/qfontengine_ft_p.h>
 #include FT_LCD_FILTER_H
@@ -199,11 +202,39 @@ SubpixelGlyphBitmap rasterizeSubpixelGlyph(const QRawFont& rawFont,
   return out;
 }
 
-QSGTexture* createRhiAtlasTexture(QQuickWindow* window,
-                                  QRhi* rhi,
+QObject* renderContextObjectForWindow(QQuickWindow* window) noexcept {
+  if (!window) return nullptr;
+  auto* d = QQuickWindowPrivate::get(window);
+  return d ? d->context : nullptr;
+}
+
+RenderContextAtlasHooks connectRenderContextAtlasHooks(
+    QObject* renderContextObj,
+    std::function<void()> onInvalidated,
+    std::function<void()> onTrim) {
+  RenderContextAtlasHooks hooks;
+  auto* rc = qobject_cast<QSGRenderContext*>(renderContextObj);
+  if (!rc) return hooks;
+
+  if (onInvalidated) {
+    hooks.invalidatedConn = QObject::connect(
+        rc, &QSGRenderContext::invalidated, rc, onInvalidated,
+        static_cast<Qt::ConnectionType>(Qt::DirectConnection | Qt::SingleShotConnection));
+    hooks.destroyedConn = QObject::connect(
+        rc, &QObject::destroyed, rc, std::move(onInvalidated), Qt::SingleShotConnection);
+  }
+  if (onTrim) {
+    hooks.trimConn = QObject::connect(
+        rc, &QSGRenderContext::releaseCachedResourcesRequested, rc, std::move(onTrim),
+        Qt::DirectConnection);
+  }
+  return hooks;
+}
+
+QSGTexture* createRhiAtlasTexture(QRhi* rhi,
                                   QRhiResourceUpdateBatch* batch,
                                   int size) {
-  if (!window || !rhi || !batch || size <= 0) return nullptr;
+  if (!rhi || !batch || size <= 0) return nullptr;
 
   std::unique_ptr<QRhiTexture> rhiTex(rhi->newTexture(QRhiTexture::RGBA8, QSize(size, size), 1, {}));
   if (!rhiTex || !rhiTex->create()) return nullptr;
@@ -213,12 +244,11 @@ QSGTexture* createRhiAtlasTexture(QQuickWindow* window,
   clearImg.fill(Qt::transparent);
   batch->uploadTexture(rhiTex.get(), clearImg);
 
-  // QQuickWindow::createTextureFromRhiTexture creates a QSGPlainTexture with m_owns_texture = true,
-  // transferring ownership of `rhiTex` to the returned QSGTexture.
-  QSGTexture* sgTex = window->createTextureFromRhiTexture(
-      rhiTex.get(), QQuickWindow::TextureHasAlphaChannel);
-  if (!sgTex) return nullptr;
-  rhiTex.release();
+  auto* sgTex = new QSGPlainTexture();
+  sgTex->setTexture(rhiTex.release());
+  sgTex->setTextureSize(QSize(size, size));
+  sgTex->setOwnsTexture(true);
+  sgTex->setHasAlphaChannel(true);
 
   // 1:1 physical-pixel rasterized glyphs use Nearest filtering (matching Qt NativeRendering)
   // so fractional HiDPI (1.25x/1.5x) never bilinear-blurs glyph stems.

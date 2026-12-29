@@ -99,8 +99,13 @@ void SharedRhiRenderLoop::disconnectSharedRcSignals(QQuickWindow* window) {
     QObject::disconnect(m_sharedRc, &QSGRenderContext::invalidated, window, &QQuickWindow::sceneGraphInvalidated);
     return;
   }
-  m_sharedRc->disconnect(SIGNAL(initialized()));
-  m_sharedRc->disconnect(SIGNAL(invalidated()));
+  for (const auto& [win, data] : m_windows) {
+    Q_UNUSED(data);
+    if (win) {
+      QObject::disconnect(m_sharedRc, &QSGRenderContext::initialized, win, &QQuickWindow::sceneGraphInitialized);
+      QObject::disconnect(m_sharedRc, &QSGRenderContext::invalidated, win, &QQuickWindow::sceneGraphInvalidated);
+    }
+  }
 }
 
 bool SharedRhiRenderLoop::prepareWindow(QQuickWindow* window, WindowData* data) {
