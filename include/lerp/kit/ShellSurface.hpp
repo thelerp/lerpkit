@@ -64,6 +64,11 @@ bool clearWindowInputRegion(QWindow* window);
 // created or running on a non-Wayland platform.
 [[nodiscard]] ::wl_surface* waylandSurfaceForWindow(QWindow* window);
 
+// Attaches a shared 1x1 transparent wl_shm buffer scaled via wp_viewporter to
+// a non-OpenGL QWindow so it maps on Wayland with zero GPU/VRAM allocation.
+// Safe no-op returning false on non-Wayland platforms.
+bool commitTransparentShmSurface(QWindow* window);
+
 // Callbacks for Wayland ext-session-lock-v1 lifecycle events (invoked on GUI thread).
 struct SessionLockCallbacks {
   std::function<void()> onLocked;

@@ -12,6 +12,7 @@
 
 #if defined(LERP_HAS_QT_WAYLAND_PRIVATE)
 #include <cmath>
+#include <cstdint>
 // libstdc++'s C++20+ <math.h> wrapper injects `using std::lerp;` into the global
 // namespace, colliding with `namespace lerp`. `<wayland-util.h>` includes `<math.h>`
 // solely for `round()`; `<cmath>` is already included above.
@@ -19,11 +20,20 @@
 #define _GLIBCXX_MATH_H 1
 using std::round;
 #endif
+#include <sys/mman.h>
+#include <unistd.h>
+#include <QtCore/qcoreapplication.h>
 #include <QtGui/qscreen_platform.h>
 #include <QtWaylandClient/private/qwaylanddisplay_p.h>
 #include <QtWaylandClient/private/qwaylandscreen_p.h>
 #include <QtWaylandClient/private/qwaylandsurface_p.h>
 #include <QtWaylandClient/private/qwaylandwindow_p.h>
+#if __has_include(<QtWaylandClient/private/qwaylandviewport_p.h>) && \
+    __has_include(<QtWaylandClient/private/wayland-viewporter-client-protocol.h>)
+#define LERP_HAS_QT_WAYLAND_VIEWPORT 1
+#include <QtWaylandClient/private/qwaylandviewport_p.h>
+#include <QtWaylandClient/private/wayland-viewporter-client-protocol.h>
+#endif
 #include <wayland-client.h>
 #endif
 
@@ -211,11 +221,195 @@ bool clearWindowInputRegion(QWindow* window) {
   return ww ? ww->wlSurface() : nullptr;
 }
 
+namespace {
+
+// Process-wide 1x1 fully transparent ARGB8888 wl_shm buffer (4 bytes RAM, 0 bytes VRAM).
+class SharedTransparentShmBuffer {
+public:
+  static SharedTransparentShmBuffer& instance() {
+    static SharedTransparentShmBuffer s;
+    return s;
+  }
+
+  ::wl_buffer* ensure(QtWaylandClient::QWaylandDisplay* disp) {
+    if (!disp || !disp->shm() || !disp->wl_display()) return nullptr;
+    ::wl_display* wlDisp = disp->wl_display();
+    if (m_buffer && m_display == wlDisp) return m_buffer;
+    reset();
+
+    ::wl_shm* shm = disp->shm()->object();
+    if (!shm) return nullptr;
+
+    const int fd = ::memfd_create("lerp-1x1-shm", MFD_CLOEXEC);
+    if (fd < 0) return nullptr;
+    const std::uint32_t zeroPixel = 0u;
+    if (::ftruncate(fd, 4) != 0 || ::write(fd, &zeroPixel, 4) != 4) {
+      ::close(fd);
+      return nullptr;
+    }
+    m_pool = wl_shm_create_pool(shm, fd, 4);
+    ::close(fd);
+    if (!m_pool) return nullptr;
+
+    m_buffer = wl_shm_pool_create_buffer(m_pool, 0, 1, 1, 4, WL_SHM_FORMAT_ARGB8888);
+    if (!m_buffer) {
+      reset();
+      return nullptr;
+    }
+    m_display = wlDisp;
+    if (!m_postRoutineAdded) {
+      m_postRoutineAdded = true;
+      qAddPostRoutine([]() { SharedTransparentShmBuffer::instance().reset(); });
+    }
+    return m_buffer;
+  }
+
+  void reset() {
+    if (m_buffer) {
+      wl_buffer_destroy(m_buffer);
+      m_buffer = nullptr;
+    }
+    if (m_pool) {
+      wl_shm_pool_destroy(m_pool);
+      m_pool = nullptr;
+    }
+    m_display = nullptr;
+  }
+
+private:
+  ::wl_display* m_display = nullptr;
+  ::wl_shm_pool* m_pool = nullptr;
+  ::wl_buffer* m_buffer = nullptr;
+  bool m_postRoutineAdded = false;
+};
+
+#if defined(LERP_HAS_QT_WAYLAND_VIEWPORT)
+struct WaylandViewportAccessor : QtWaylandClient::QWaylandWindow {
+  static ::wp_viewport* existingViewport(QtWaylandClient::QWaylandWindow* ww) noexcept {
+    if constexpr (requires(WaylandViewportAccessor& a) { a.mViewport; }) {
+      if (const auto& vp = ww->*(&WaylandViewportAccessor::mViewport)) {
+        return vp->object();
+      }
+    }
+    return nullptr;
+  }
+};
+
+class TransparentShmViewportBridge final : public QObject {
+public:
+  explicit TransparentShmViewportBridge(QWindow* win)
+      : QObject(win)
+      , m_window(win) {
+    if (win) win->installEventFilter(this);
+  }
+
+  ~TransparentShmViewportBridge() override {
+    destroyOwnedViewport();
+  }
+
+  ::wp_viewport* ensureViewport(QtWaylandClient::QWaylandWindow* ww, ::wl_surface* surf) {
+    if (!ww || !surf) return nullptr;
+    if (::wp_viewport* qtVp = WaylandViewportAccessor::existingViewport(ww)) {
+      destroyOwnedViewport();
+      return qtVp;
+    }
+    if (m_ownedViewport && m_boundSurface == surf) {
+      return m_ownedViewport;
+    }
+    destroyOwnedViewport();
+    auto* disp = ww->display();
+    if (!disp || !disp->viewporter() || !disp->viewporter()->isInitialized()) return nullptr;
+    m_ownedViewport = disp->viewporter()->get_viewport(surf);
+    if (m_ownedViewport) {
+      m_boundSurface = surf;
+      connectHandle(ww);
+    }
+    return m_ownedViewport;
+  }
+
+  void destroyOwnedViewport() {
+    if (m_ownedViewport) {
+      wp_viewport_destroy(m_ownedViewport);
+      m_ownedViewport = nullptr;
+    }
+    m_boundSurface = nullptr;
+  }
+
+protected:
+  bool eventFilter(QObject* watched, QEvent* event) override {
+    if (watched == m_window && event->type() == QEvent::PlatformSurface) {
+      const auto* pse = static_cast<QPlatformSurfaceEvent*>(event);
+      if (pse->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed) {
+        destroyOwnedViewport();
+        m_connectedHandle = nullptr;
+      }
+    }
+    return QObject::eventFilter(watched, event);
+  }
+
+private:
+  void connectHandle(QtWaylandClient::QWaylandWindow* ww) {
+    if (!ww || m_connectedHandle == ww) return;
+    m_connectedHandle = ww;
+    QObject::connect(ww, &QtWaylandClient::QWaylandWindow::wlSurfaceDestroyed, this,
+                     [this]() { destroyOwnedViewport(); });
+  }
+
+  QWindow* m_window = nullptr;
+  QPointer<QObject> m_connectedHandle;
+  ::wl_surface* m_boundSurface = nullptr;
+  ::wp_viewport* m_ownedViewport = nullptr;
+};
+#endif
+
+} // namespace
+
+bool commitTransparentShmSurface(QWindow* window) {
+  if (!window || !window->handle() || !isWaylandPlatform()) return false;
+  auto* ww = dynamic_cast<QtWaylandClient::QWaylandWindow*>(window->handle());
+  if (!ww || ww->windowType() != QtWaylandClient::QWaylandWindow::Shm) return false;
+
+  ::wl_surface* surf = ww->wlSurface();
+  auto* disp = ww->display();
+  if (!surf || !disp) return false;
+
+  ::wl_buffer* buf = SharedTransparentShmBuffer::instance().ensure(disp);
+  if (!buf) return false;
+
+  const int w = std::max(1, window->width());
+  const int h = std::max(1, window->height());
+  wl_surface_set_opaque_region(surf, nullptr);
+  wl_surface_set_buffer_scale(surf, 1);
+
+#if defined(LERP_HAS_QT_WAYLAND_VIEWPORT)
+  auto* bridge = window->property("_transparentShmViewportBridge").value<TransparentShmViewportBridge*>();
+  if (!bridge) {
+    bridge = new TransparentShmViewportBridge(window);
+    window->setProperty("_transparentShmViewportBridge", QVariant::fromValue(bridge));
+  }
+  if (::wp_viewport* vp = bridge->ensureViewport(ww, surf)) {
+    wp_viewport_set_source(vp, wl_fixed_from_int(-1), wl_fixed_from_int(-1),
+                           wl_fixed_from_int(-1), wl_fixed_from_int(-1));
+    wp_viewport_set_destination(vp, w, h);
+  }
+#endif
+
+  wl_surface_attach(surf, buf, 0, 0);
+  if (wl_proxy_get_version(reinterpret_cast<wl_proxy*>(surf)) >= WL_SURFACE_DAMAGE_BUFFER_SINCE_VERSION) {
+    wl_surface_damage_buffer(surf, 0, 0, 1, 1);
+  } else {
+    wl_surface_damage(surf, 0, 0, w, h);
+  }
+  wl_surface_commit(surf);
+  return true;
+}
+
 #else
 
 bool applyWindowInputRegion(QWindow*, const QRegion&) { return false; }
 bool clearWindowInputRegion(QWindow*) { return false; }
 ::wl_surface* waylandSurfaceForWindow(QWindow*) { return nullptr; }
+bool commitTransparentShmSurface(QWindow*) { return false; }
 
 #endif
 

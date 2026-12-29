@@ -44,6 +44,10 @@ bool clearWindowInputRegion(QWindow* window) {
   return runtime::waylandSurfaceForWindow(window);
 }
 
+bool commitTransparentShmSurface(QWindow* window) {
+  return runtime::commitTransparentShmSurface(window);
+}
+
 bool acquireSessionLock(const SessionLockCallbacks& callbacks) {
   return runtime::acquireSessionLock(callbacks);
 }

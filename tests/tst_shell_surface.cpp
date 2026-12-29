@@ -244,6 +244,7 @@ int main(int argc, char* argv[]) {
     assert(!configureLayerSurface(nullptr, cfg));
     assert(!setWindowInputRegion(nullptr, QRegion()));
     assert(!clearWindowInputRegion(nullptr));
+    assert(!commitTransparentShmSurface(nullptr));
     assert(!configureSessionLockSurface(nullptr, nullptr));
     assert(!isSessionLockActive());
     assert(!isSessionLocked());

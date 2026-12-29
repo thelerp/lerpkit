@@ -23,6 +23,11 @@ bool clearWindowInputRegion(QWindow* window);
 // created or on a non-Wayland platform.
 ::wl_surface* waylandSurfaceForWindow(QWindow* window);
 
+// Attaches a shared 1x1 transparent wl_shm buffer scaled via wp_viewporter to
+// a RasterSurface (QWaylandShmWindow) QWindow so it maps with zero GPU/VRAM.
+// Safe no-op returning false on non-Wayland platforms.
+bool commitTransparentShmSurface(QWindow* window);
+
 // Updates xdg_toplevel app_id on a QWindow's Wayland shell surface.
 void applyWaylandShellAppId(QWindow* window, const QString& appId);
 
